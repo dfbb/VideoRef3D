@@ -1,7 +1,7 @@
 import type {
   ActionCategory,
   AppSettings,
-  CommandMessage,
+  Command,
   DefaultApplied,
   DirtySet,
   ExportPassName,
@@ -344,7 +344,7 @@ export class ApiClient {
 
   // ---- Commands / Undo / Redo ----
 
-  async sendCommand(projectId: string, command: CommandMessage): Promise<CommandResponse> {
+  async sendCommand(projectId: string, command: Command): Promise<CommandResponse> {
     return this.requestJson<CommandResponse>(
       `/api/projects/${encodeURIComponent(projectId)}/command`,
       {

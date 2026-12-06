@@ -4,6 +4,7 @@ import {
   type AppSettings,
   type ExportRequestJob,
   type LockEntry,
+  type PatchOp,
   type ProjectState,
   type PropDisplayMode,
   type PublicLLMModel,
@@ -41,18 +42,50 @@ export interface StateSyncPayload {
   skipped_locked?: string[];
 }
 
+function hasLockedDescendant(path: string, locks: readonly LockEntry[]): boolean {
+  const prefix = `${path}.`;
+  return locks.some((entry) => {
+    const locked = entry.path.trim();
+    return locked.length > 0 && locked.startsWith(prefix);
+  });
+}
+
 /**
  * Hierarchical dot-delimited lock matcher mirroring backend `locks.py`:
  * locking `beat.b1` locks `beat.b1` and `beat.b1.clip`, NOT `beat.b10`.
  */
 export function isPathLocked(path: string, locks: readonly LockEntry[]): boolean {
+  const target = path.trim();
+  if (!target) return false;
   for (const entry of locks) {
-    const prefix = entry.path;
-    if (path === prefix || path.startsWith(`${prefix}.`)) {
+    const locked = entry.path.trim();
+    if (!locked) continue;
+    if (target === locked || target.startsWith(`${locked}.`)) {
       return true;
     }
   }
   return false;
+}
+
+/** Mirrors backend `filter_locked_ops` (also blocks `remove` of a locked descendant's parent). */
+export function filterLockedOps(
+  ops: readonly PatchOp[],
+  locks: readonly LockEntry[],
+): { allowed: PatchOp[]; skippedLocked: string[] } {
+  const allowed: PatchOp[] = [];
+  const skippedLocked: string[] = [];
+  for (const op of ops) {
+    const target = op.path.trim();
+    const blocked =
+      isPathLocked(target, locks) ||
+      (op.op === 'remove' && hasLockedDescendant(target, locks));
+    if (blocked) {
+      skippedLocked.push(op.path);
+    } else {
+      allowed.push(op);
+    }
+  }
+  return { allowed, skippedLocked };
 }
 
 function clampFrame(frame: number, durationFrames: number): number {
@@ -63,7 +96,7 @@ function clampFrame(frame: number, durationFrames: number): number {
 }
 
 function configureBufferForProject(fb: FrameBuffer, project: ProjectState): void {
-  const actorIds = project.cast.actors.map((actor, idx) => actor.numeric_id ?? idx);
+  const actorIds = project.cast.map((_, idx) => idx);
   const propIds = project.stage.props.map((_, idx) => idx);
   const totalFrames = Math.max(1, project.duration_frames || DEFAULT_DURATION_FRAMES);
   fb.configure(totalFrames, actorIds, propIds, 22);
