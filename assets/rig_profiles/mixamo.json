@@ -1,0 +1,39 @@
+{
+  "name": "mixamo",
+  "detect_patterns": [
+    "^mixamorig[:_]?Hips$",
+    "^mixamorig[:_]?LeftUpLeg$",
+    "^mixamorig[:_]?RightUpLeg$",
+    "^mixamorig[:_]?Spine2$"
+  ],
+  "strip_suffix_regex": null,
+  "source_up_axis": "Y",
+  "default_scale": 0.01,
+  "joint_map": {
+    "Hips": ["mixamorig:Hips", "mixamorig_Hips", "mixamorigHips", "Hips"],
+    "Spine1": ["mixamorig:Spine", "mixamorig_Spine", "mixamorigSpine", "Spine"],
+    "Spine2": ["mixamorig:Spine1", "mixamorig_Spine1", "mixamorigSpine1", "Spine1"],
+    "Chest": ["mixamorig:Spine2", "mixamorig_Spine2", "mixamorigSpine2", "Spine2"],
+    "Neck1": ["mixamorig:Neck", "mixamorig_Neck", "mixamorigNeck", "Neck"],
+    "Head": ["mixamorig:Head", "mixamorig_Head", "mixamorigHead", "Head"],
+    "LeftShoulder": ["mixamorig:LeftShoulder", "mixamorig_LeftShoulder", "mixamorigLeftShoulder", "LeftShoulder"],
+    "LeftArm": ["mixamorig:LeftArm", "mixamorig_LeftArm", "mixamorigLeftArm", "LeftArm"],
+    "LeftForeArm": ["mixamorig:LeftForeArm", "mixamorig_LeftForeArm", "mixamorigLeftForeArm", "LeftForeArm"],
+    "LeftHand": ["mixamorig:LeftHand", "mixamorig_LeftHand", "mixamorigLeftHand", "LeftHand"],
+    "RightShoulder": ["mixamorig:RightShoulder", "mixamorig_RightShoulder", "mixamorigRightShoulder", "RightShoulder"],
+    "RightArm": ["mixamorig:RightArm", "mixamorig_RightArm", "mixamorigRightArm", "RightArm"],
+    "RightForeArm": ["mixamorig:RightForeArm", "mixamorig_RightForeArm", "mixamorigRightForeArm", "RightForeArm"],
+    "RightHand": ["mixamorig:RightHand", "mixamorig_RightHand", "mixamorigRightHand", "RightHand"],
+    "LeftLeg": ["mixamorig:LeftUpLeg", "mixamorig_LeftUpLeg", "mixamorigLeftUpLeg", "LeftUpLeg"],
+    "LeftShin": ["mixamorig:LeftLeg", "mixamorig_LeftLeg", "mixamorigLeftLeg", "LeftLeg"],
+    "LeftFoot": ["mixamorig:LeftFoot", "mixamorig_LeftFoot", "mixamorigLeftFoot", "LeftFoot"],
+    "LeftToeBase": ["mixamorig:LeftToeBase", "mixamorig_LeftToeBase", "mixamorigLeftToeBase", "LeftToeBase"],
+    "RightLeg": ["mixamorig:RightUpLeg", "mixamorig_RightUpLeg", "mixamorigRightUpLeg", "RightUpLeg"],
+    "RightShin": ["mixamorig:RightLeg", "mixamorig_RightLeg", "mixamorigRightLeg", "RightLeg"],
+    "RightFoot": ["mixamorig:RightFoot", "mixamorig_RightFoot", "mixamorigRightFoot", "RightFoot"],
+    "RightToeBase": ["mixamorig:RightToeBase", "mixamorig_RightToeBase", "mixamorigRightToeBase", "RightToeBase"]
+  },
+  "spine_split": {},
+  "twist_bones": {},
+  "is_rigid_flat": false
+}

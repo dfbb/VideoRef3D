@@ -1,0 +1,39 @@
+{
+  "name": "biped",
+  "detect_patterns": [
+    "^Bip00?1([ _]Pelvis)?$",
+    "^Bip00?1[ _]L[ _]Thigh$",
+    "^Bip00?1[ _]R[ _]Thigh$",
+    "^Bip00?1[ _]Spine$"
+  ],
+  "strip_suffix_regex": null,
+  "source_up_axis": "Z",
+  "default_scale": 0.01,
+  "joint_map": {
+    "Hips": ["Bip001 Pelvis", "Bip001_Pelvis", "Bip01 Pelvis", "Bip01_Pelvis", "Bip001", "Bip01"],
+    "Spine1": ["Bip001 Spine", "Bip001_Spine", "Bip01 Spine", "Bip01_Spine"],
+    "Spine2": ["Bip001 Spine1", "Bip001_Spine1", "Bip01 Spine1", "Bip01_Spine1"],
+    "Chest": ["Bip001 Spine2", "Bip001_Spine2", "Bip01 Spine2", "Bip01_Spine2", "Bip001 Spine3", "Bip001_Spine3"],
+    "Neck1": ["Bip001 Neck", "Bip001_Neck", "Bip01 Neck", "Bip01_Neck"],
+    "Head": ["Bip001 Head", "Bip001_Head", "Bip01 Head", "Bip01_Head"],
+    "LeftShoulder": ["Bip001 L Clavicle", "Bip001_L_Clavicle", "Bip01 L Clavicle", "Bip01_L_Clavicle"],
+    "LeftArm": ["Bip001 L UpperArm", "Bip001_L_UpperArm", "Bip01 L UpperArm", "Bip01_L_UpperArm"],
+    "LeftForeArm": ["Bip001 L Forearm", "Bip001_L_Forearm", "Bip01 L Forearm", "Bip01_L_Forearm"],
+    "LeftHand": ["Bip001 L Hand", "Bip001_L_Hand", "Bip01 L Hand", "Bip01_L_Hand"],
+    "RightShoulder": ["Bip001 R Clavicle", "Bip001_R_Clavicle", "Bip01 R Clavicle", "Bip01_R_Clavicle"],
+    "RightArm": ["Bip001 R UpperArm", "Bip001_R_UpperArm", "Bip01 R UpperArm", "Bip01_R_UpperArm"],
+    "RightForeArm": ["Bip001 R Forearm", "Bip001_R_Forearm", "Bip01 R Forearm", "Bip01_R_Forearm"],
+    "RightHand": ["Bip001 R Hand", "Bip001_R_Hand", "Bip01 R Hand", "Bip01_R_Hand"],
+    "LeftLeg": ["Bip001 L Thigh", "Bip001_L_Thigh", "Bip01 L Thigh", "Bip01_L_Thigh"],
+    "LeftShin": ["Bip001 L Calf", "Bip001_L_Calf", "Bip01 L Calf", "Bip01_L_Calf"],
+    "LeftFoot": ["Bip001 L Foot", "Bip001_L_Foot", "Bip01 L Foot", "Bip01_L_Foot"],
+    "LeftToeBase": ["Bip001 L Toe0", "Bip001_L_Toe0", "Bip01 L Toe0", "Bip01_L_Toe0"],
+    "RightLeg": ["Bip001 R Thigh", "Bip001_R_Thigh", "Bip01 R Thigh", "Bip01_R_Thigh"],
+    "RightShin": ["Bip001 R Calf", "Bip001_R_Calf", "Bip01 R Calf", "Bip01_R_Calf"],
+    "RightFoot": ["Bip001 R Foot", "Bip001_R_Foot", "Bip01 R Foot", "Bip01_R_Foot"],
+    "RightToeBase": ["Bip001 R Toe0", "Bip001_R_Toe0", "Bip01 R Toe0", "Bip01_R_Toe0"]
+  },
+  "spine_split": {},
+  "twist_bones": {},
+  "is_rigid_flat": false
+}

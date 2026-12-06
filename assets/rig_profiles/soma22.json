@@ -1,0 +1,41 @@
+{
+  "name": "soma22",
+  "detect_patterns": [
+    "^Hips$",
+    "^Spine1$",
+    "^Spine2$",
+    "^Chest$",
+    "^Neck1$",
+    "^LeftShin$"
+  ],
+  "strip_suffix_regex": null,
+  "source_up_axis": "Y",
+  "default_scale": 1.0,
+  "joint_map": {
+    "Hips": ["Hips"],
+    "Spine1": ["Spine1"],
+    "Spine2": ["Spine2"],
+    "Chest": ["Chest"],
+    "Neck1": ["Neck1"],
+    "Head": ["Head"],
+    "LeftShoulder": ["LeftShoulder"],
+    "LeftArm": ["LeftArm"],
+    "LeftForeArm": ["LeftForeArm"],
+    "LeftHand": ["LeftHand"],
+    "RightShoulder": ["RightShoulder"],
+    "RightArm": ["RightArm"],
+    "RightForeArm": ["RightForeArm"],
+    "RightHand": ["RightHand"],
+    "LeftLeg": ["LeftLeg"],
+    "LeftShin": ["LeftShin"],
+    "LeftFoot": ["LeftFoot"],
+    "LeftToeBase": ["LeftToeBase"],
+    "RightLeg": ["RightLeg"],
+    "RightShin": ["RightShin"],
+    "RightFoot": ["RightFoot"],
+    "RightToeBase": ["RightToeBase"]
+  },
+  "spine_split": {},
+  "twist_bones": {},
+  "is_rigid_flat": true
+}

@@ -1,0 +1,57 @@
+{
+  "name": "ue5",
+  "detect_patterns": [
+    "^pelvis(_\\d+)?$",
+    "^spine_01(_\\d+)?$",
+    "^clavicle_l(_\\d+)?$",
+    "^thigh_l(_\\d+)?$",
+    "^calf_l(_\\d+)?$"
+  ],
+  "strip_suffix_regex": "_\\d+$",
+  "source_up_axis": "Z",
+  "default_scale": 1.0,
+  "joint_map": {
+    "Hips": ["pelvis", "Pelvis"],
+    "Spine1": ["spine_01", "Spine_01"],
+    "Spine2": ["spine_03", "spine_02", "Spine_03", "Spine_02"],
+    "Chest": ["spine_05", "spine_04", "spine_03", "Spine_05", "Spine_04"],
+    "Neck1": ["neck_01", "Neck_01"],
+    "Head": ["head", "Head"],
+    "LeftShoulder": ["clavicle_l", "Clavicle_L"],
+    "LeftArm": ["upperarm_l", "UpperArm_L"],
+    "LeftForeArm": ["lowerarm_l", "LowerArm_L"],
+    "LeftHand": ["hand_l", "Hand_L"],
+    "RightShoulder": ["clavicle_r", "Clavicle_R"],
+    "RightArm": ["upperarm_r", "UpperArm_R"],
+    "RightForeArm": ["lowerarm_r", "LowerArm_R"],
+    "RightHand": ["hand_r", "Hand_R"],
+    "LeftLeg": ["thigh_l", "Thigh_L"],
+    "LeftShin": ["calf_l", "Calf_L"],
+    "LeftFoot": ["foot_l", "Foot_L"],
+    "LeftToeBase": ["ball_l", "Ball_L"],
+    "RightLeg": ["thigh_r", "Thigh_R"],
+    "RightShin": ["calf_r", "Calf_R"],
+    "RightFoot": ["foot_r", "Foot_R"],
+    "RightToeBase": ["ball_r", "Ball_R"]
+  },
+  "spine_split": {
+    "Spine1": {
+      "spine_01": 0.5,
+      "spine_02": 0.5
+    },
+    "Spine2": {
+      "spine_03": 1.0
+    },
+    "Chest": {
+      "spine_04": 0.5,
+      "spine_05": 0.5
+    }
+  },
+  "twist_bones": {
+    "upperarm_twist_01_l": ["upperarm_l", 0.5],
+    "lowerarm_twist_01_l": ["lowerarm_l", 0.5],
+    "upperarm_twist_01_r": ["upperarm_r", 0.5],
+    "lowerarm_twist_01_r": ["lowerarm_r", 0.5]
+  },
+  "is_rigid_flat": false
+}

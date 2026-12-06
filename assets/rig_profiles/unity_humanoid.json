@@ -1,0 +1,40 @@
+{
+  "name": "unity_humanoid",
+  "detect_patterns": [
+    "^LeftUpperLeg$",
+    "^RightUpperLeg$",
+    "^LeftLowerLeg$",
+    "^LeftUpperArm$",
+    "^UpperChest$"
+  ],
+  "strip_suffix_regex": null,
+  "source_up_axis": "Y",
+  "default_scale": 1.0,
+  "joint_map": {
+    "Hips": ["Hips"],
+    "Spine1": ["Spine"],
+    "Spine2": ["Chest"],
+    "Chest": ["UpperChest", "Chest"],
+    "Neck1": ["Neck"],
+    "Head": ["Head"],
+    "LeftShoulder": ["LeftShoulder"],
+    "LeftArm": ["LeftUpperArm"],
+    "LeftForeArm": ["LeftLowerArm"],
+    "LeftHand": ["LeftHand"],
+    "RightShoulder": ["RightShoulder"],
+    "RightArm": ["RightUpperArm"],
+    "RightForeArm": ["RightLowerArm"],
+    "RightHand": ["RightHand"],
+    "LeftLeg": ["LeftUpperLeg"],
+    "LeftShin": ["LeftLowerLeg"],
+    "LeftFoot": ["LeftFoot"],
+    "LeftToeBase": ["LeftToes"],
+    "RightLeg": ["RightUpperLeg"],
+    "RightShin": ["RightLowerLeg"],
+    "RightFoot": ["RightFoot"],
+    "RightToeBase": ["RightToes"]
+  },
+  "spine_split": {},
+  "twist_bones": {},
+  "is_rigid_flat": false
+}

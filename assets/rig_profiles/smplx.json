@@ -1,0 +1,40 @@
+{
+  "name": "smplx",
+  "detect_patterns": [
+    "^pelvis$",
+    "^left_hip$",
+    "^right_hip$",
+    "^spine1$",
+    "^left_collar$"
+  ],
+  "strip_suffix_regex": null,
+  "source_up_axis": "Y",
+  "default_scale": 1.0,
+  "joint_map": {
+    "Hips": ["pelvis", "Pelvis", "root"],
+    "Spine1": ["spine1", "Spine1"],
+    "Spine2": ["spine2", "Spine2"],
+    "Chest": ["spine3", "Spine3"],
+    "Neck1": ["neck", "Neck"],
+    "Head": ["head", "Head"],
+    "LeftShoulder": ["left_collar", "L_Collar"],
+    "LeftArm": ["left_shoulder", "L_Shoulder"],
+    "LeftForeArm": ["left_elbow", "L_Elbow"],
+    "LeftHand": ["left_wrist", "L_Wrist"],
+    "RightShoulder": ["right_collar", "R_Collar"],
+    "RightArm": ["right_shoulder", "R_Shoulder"],
+    "RightForeArm": ["right_elbow", "R_Elbow"],
+    "RightHand": ["right_wrist", "R_Wrist"],
+    "LeftLeg": ["left_hip", "L_Hip"],
+    "LeftShin": ["left_knee", "L_Knee"],
+    "LeftFoot": ["left_ankle", "L_Ankle"],
+    "LeftToeBase": ["left_foot", "L_Foot"],
+    "RightLeg": ["right_hip", "R_Hip"],
+    "RightShin": ["right_knee", "R_Knee"],
+    "RightFoot": ["right_ankle", "R_Ankle"],
+    "RightToeBase": ["right_foot", "R_Foot"]
+  },
+  "spine_split": {},
+  "twist_bones": {},
+  "is_rigid_flat": false
+}
