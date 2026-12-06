@@ -1,0 +1,37 @@
+# Secrets — NEVER commit
+config.yaml
+.env
+.env.*
+!.env.example
+
+# Local runtime & large media
+motion_lib/raw_fbx/
+motion_lib/clips/
+motion_lib/*.sqlite
+motion_lib/*.sqlite-*
+motion_lib/embeddings.npy
+motion_lib/embedding_ids.json
+exports/
+projects/
+
+# Python
+.venv/
+backend/.venv/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Node / Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Local tooling / OS
+.agy-memory/
+.DS_Store
+*.swp
+*.log
