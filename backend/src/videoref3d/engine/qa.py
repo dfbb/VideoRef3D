@@ -1107,7 +1107,8 @@ def run_kinematic_qa(
                 if beat.contact is not None and int(beat.contact.hitstop_frames) > 0:
                     hf = int(beat.contact.hit_frame)
                     hs = int(beat.contact.hitstop_frames)
-                    strict_exempt[max(0, hf) : min(t_len, hf + hs)] = True
+                    if bs <= hf < be:
+                        strict_exempt[max(0, hf) : min(t_len, hf + hs)] = True
 
             for ev in compiled.contact_events:
                 if aid in (str(ev.get("attacker", "")), str(ev.get("defender", ""))):

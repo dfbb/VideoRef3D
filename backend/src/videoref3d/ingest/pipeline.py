@@ -197,11 +197,15 @@ def _process_single_file(task: _FileTask) -> _FileResult:
         arm_counts.setdefault(rm.name, set()).add(int(rm.armature_index))
 
     seen_local_ids: set[str] = set()
+    existing_slugs = {(_slugify(act), arm) for act, arm in task.existing_for_sha}
     for rm in raw_motions:
         action_name = rm.name or fp.stem
         arm_idx = int(rm.armature_index)
 
-        if not task.force and (action_name, arm_idx) in task.existing_for_sha:
+        if not task.force and (
+            (action_name, arm_idx) in task.existing_for_sha
+            or (_slugify(action_name), arm_idx) in existing_slugs
+        ):
             result.skipped_existing += 1
             continue
 
@@ -241,6 +245,13 @@ def _process_single_file(task: _FileTask) -> _FileResult:
             )
             clip.hand_pose = str(caption.get("hand_pose", "relaxed"))
 
+            resolved_motion_type: Literal["root_motion", "in_place"] = (
+                "root_motion"
+                if str(caption.get("motion_type") or features["motion_type"]) == "root_motion"
+                else "in_place"
+            )
+            is_loopable = bool(features["is_loopable"])
+
             meta = _sanitize_json_metadata(rm.metadata)
             meta.update(
                 {
@@ -252,6 +263,8 @@ def _process_single_file(task: _FileTask) -> _FileResult:
                     "rel_dir": task.rel_dir,
                     "file_sha256": task.file_sha256,
                     "rig_profile": profile.name,
+                    "motion_type": resolved_motion_type,
+                    "is_loopable": is_loopable,
                     "displacement_xz_vec": list(features["displacement_xz"]),
                     "strike_candidates_detail": features["strike_candidates"],
                     "limb": caption["limb"],
@@ -273,10 +286,10 @@ def _process_single_file(task: _FileTask) -> _FileResult:
                 file_path=rel_clip_path.as_posix(),
                 duration_frames=int(features["duration_frames"]),
                 fps=clip.fps,
-                motion_type=features["motion_type"],
+                motion_type=resolved_motion_type,
                 displacement_xz=float(features["displacement_m"]),
                 delta_yaw_deg=float(features["delta_yaw_deg"]),
-                is_loopable=bool(features["is_loopable"]),
+                is_loopable=is_loopable,
                 has_airtime=bool(features["has_airtime"]),
                 source_hip_height_m=clip.source_hip_height_m,
                 source_height_m=clip.source_height_m,
@@ -454,12 +467,15 @@ def ingest_directory(
         executor: ProcessPoolExecutor | None = (
             ProcessPoolExecutor(max_workers=workers) if use_pool else None
         )
-        queued_npz_keys: set[tuple[str, str]] = set()
 
         try:
-            for batch_start in range(0, len(native_files), _BATCH_SIZE):
-                batch_files = native_files[batch_start : batch_start + _BATCH_SIZE]
+            pending_files: list[Path] = list(native_files)
+            while pending_files:
+                batch_files = pending_files[:_BATCH_SIZE]
+                pending_files = pending_files[_BATCH_SIZE:]
+                deferred_files: list[Path] = []
                 batch_tasks: list[_FileTask] = []
+                in_flight_targets: set[tuple[str, str]] = set()
 
                 for fp in batch_files:
                     rel_file = fp.relative_to(src_root).as_posix()
@@ -474,15 +490,22 @@ def ingest_directory(
                         continue
 
                     sha_entries = existing_by_sha.get(file_sha, set())
+                    stem_slug = _slugify(fp.stem)
                     if not force and fp.suffix.lower() == ".npz":
-                        if (fp.stem, 0) in sha_entries:
-                            matched = sum(1 for act, _ in sha_entries if act == fp.stem)
-                            summary.skipped_existing += max(1, matched)
+                        matched = sum(
+                            1
+                            for act, arm in sha_entries
+                            if arm == 0 and (act == fp.stem or _slugify(act) == stem_slug)
+                        )
+                        if matched > 0:
+                            summary.skipped_existing += matched
                             continue
-                        if (file_sha, fp.stem) in queued_npz_keys:
-                            summary.skipped_existing += 1
-                            continue
-                        queued_npz_keys.add((file_sha, fp.stem))
+
+                    target_key = (file_sha, stem_slug)
+                    if target_key in in_flight_targets:
+                        deferred_files.append(fp)
+                        continue
+                    in_flight_targets.add(target_key)
 
                     batch_tasks.append(
                         _FileTask(
@@ -500,6 +523,8 @@ def ingest_directory(
                     )
 
                 if not batch_tasks:
+                    if deferred_files:
+                        pending_files = deferred_files + pending_files
                     continue
 
                 batch_results: list[tuple[_FileTask, _FileResult]] = []
@@ -532,6 +557,8 @@ def ingest_directory(
                     store.record_ingest_runs(batch_runs)
                     for sha, act_name, arm_idx, _, _ in batch_runs:
                         existing_by_sha.setdefault(sha, set()).add((act_name, arm_idx))
+                if deferred_files:
+                    pending_files = deferred_files + pending_files
         finally:
             if executor is not None:
                 executor.shutdown(wait=True)

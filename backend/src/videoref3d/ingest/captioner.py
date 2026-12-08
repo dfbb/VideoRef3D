@@ -657,6 +657,7 @@ def rule_caption_clip(
     return {
         "title": title,
         "category": category,
+        "motion_type": motion_tag,
         "tags": tags,
         "summary_en": summary_en,
         "summary_zh": summary_zh,

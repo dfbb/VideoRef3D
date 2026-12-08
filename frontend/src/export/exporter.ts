@@ -439,7 +439,7 @@ export async function runMultiPassExport(
   deps: ExportDependencies = {},
 ): Promise<ExportResult> {
   const startedAt = Date.now();
-  const resolvedJobId = options.jobId?.trim() || `local_${project.id}_${Date.now()}`;
+  const resolvedJobId = options.jobId?.trim() || `local_${project.id}_${startedAt}`;
   const artifacts: ExportArtifact[] = [];
   const uploaded: string[] = [];
   let entityIds: Record<string, string> | undefined;

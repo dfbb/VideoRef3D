@@ -368,6 +368,38 @@ def _bone_twist_axis(vref_joint: str) -> np.ndarray:
     return np.array([1.0, 0.0, 0.0], dtype=np.float64)
 
 
+def _resample_foot_contacts(
+    contacts_raw: Any,
+    t_in: int,
+    src_fps: float,
+    target_fps: int,
+    t_out: int,
+) -> np.ndarray | None:
+    """Resample precomputed ``(T_in, 2)`` source foot contacts onto the retargeted timeline."""
+    if contacts_raw is None or t_in <= 0 or t_out <= 0:
+        return None
+    try:
+        contacts = np.asarray(contacts_raw, dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+    if contacts.ndim != 2 or contacts.shape != (t_in, 2) or not np.all(np.isfinite(contacts)):
+        return None
+    if t_out == t_in:
+        return (contacts >= 0.5).astype(np.uint8)
+    if t_in == 1 or src_fps <= 0:
+        return np.repeat((contacts[:1] >= 0.5).astype(np.uint8), t_out, axis=0)
+
+    times = np.arange(t_in, dtype=np.float64) / float(src_fps)
+    target_times = np.linspace(0.0, float(times[-1]), t_out, dtype=np.float64)
+    idx_hi = np.clip(np.searchsorted(times, target_times, side="right"), 1, t_in - 1)
+    idx_lo = idx_hi - 1
+    dt = times[idx_hi] - times[idx_lo]
+    alpha = np.where(dt > 1e-12, (target_times - times[idx_lo]) / np.where(dt > 1e-12, dt, 1.0), 0.0)
+    alpha = np.clip(alpha, 0.0, 1.0)[:, np.newaxis]
+    interp = (1.0 - alpha) * contacts[idx_lo] + alpha * contacts[idx_hi]
+    return (interp >= 0.5).astype(np.uint8)
+
+
 def retarget_raw_motion(
     raw: RawSkeletonMotion,
     profile: RigProfile,
@@ -526,8 +558,16 @@ def retarget_raw_motion(
     rot_f32 = canon_rot.astype(np.float32)
     pos_f32 = root_pos_rs64.astype(np.float32)
 
-    wpos, _ = forward_kinematics(pos_f32, rot_f32)
-    foot_contact = compute_foot_contact(wpos, fps=target_fps)
+    foot_contact = _resample_foot_contacts(
+        raw.metadata.get("source_foot_contacts"),
+        anim_rot_in.shape[0],
+        raw.fps,
+        target_fps,
+        t_out,
+    )
+    if foot_contact is None:
+        wpos, _ = forward_kinematics(pos_f32, rot_f32)
+        foot_contact = compute_foot_contact(wpos, fps=target_fps)
     entry_feat = compute_pose_feature(pos_f32, rot_f32, 0, fps=target_fps) if t_out > 0 else None
     exit_feat = compute_pose_feature(pos_f32, rot_f32, t_out - 1, fps=target_fps) if t_out > 0 else None
 

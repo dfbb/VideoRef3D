@@ -453,7 +453,7 @@ export const App: React.FC = () => {
       useStudioStore
         .getState()
         .showToast(
-          'Offline demo loaded — start `videoref3d serve` for live LLM planning, FBX search & VRF1 streaming.',
+          'Offline demo loaded — start `videoref3d serve` for live LLM planning, Motion Library search & VRF1 streaming.',
           'info',
           6000,
         );
@@ -1380,7 +1380,7 @@ export const App: React.FC = () => {
         onDispatchPatch={dispatchPatch}
       />
 
-      {/* Full FBX Motion Library Search Modal */}
+      {/* Full Motion Library Search Modal */}
       <MotionLibraryModal
         open={motionModalOpen}
         onClose={() => setMotionModalOpen(false)}

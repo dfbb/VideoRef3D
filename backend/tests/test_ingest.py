@@ -631,10 +631,10 @@ def test_kimodo_npz_reads_soma77_metadata_and_prefers_local_rot_xyzw(tmp_path: P
 
     t_in = 31
     fc4 = np.zeros((t_in, 4), dtype=np.float32)
-    fc4[:, 0] = 0.1
-    fc4[:, 1] = 0.9  # left foot max -> 0.9
-    fc4[:, 2] = 0.7  # right foot max -> 0.7
-    fc4[:, 3] = 0.2
+    fc4[:16, 0] = 0.1
+    fc4[:16, 1] = 0.9  # first half: left foot grounded
+    fc4[16:, 2] = 0.8  # second half: right foot grounded
+    fc4[16:, 3] = 0.2
 
     soma_meta = {
         "schema_version": "soma77_v1",
@@ -667,8 +667,10 @@ def test_kimodo_npz_reads_soma77_metadata_and_prefers_local_rot_xyzw(tmp_path: P
     src_fc = raw.metadata.get("source_foot_contacts")
     assert isinstance(src_fc, np.ndarray)
     assert src_fc.shape == (t_in, 2)
-    assert np.allclose(src_fc[:, 0], 0.9, atol=1e-5)
-    assert np.allclose(src_fc[:, 1], 0.7, atol=1e-5)
+    assert np.allclose(src_fc[:16, 0], 0.9, atol=1e-5)
+    assert np.allclose(src_fc[16:, 0], 0.0, atol=1e-5)
+    assert np.allclose(src_fc[:16, 1], 0.0, atol=1e-5)
+    assert np.allclose(src_fc[16:, 1], 0.8, atol=1e-5)
 
     # 2. Rule captioner uses is_in_place when motion_type is ambiguous
     cap_ambig = rule_caption_clip(
@@ -678,11 +680,12 @@ def test_kimodo_npz_reads_soma77_metadata_and_prefers_local_rot_xyzw(tmp_path: P
         extra_meta={"soma77_meta": soma_meta},
     )
     assert cap_ambig["category"] == "combat_kick"
+    assert cap_ambig["motion_type"] == "root_motion"
     assert "root_motion" in cap_ambig["tags"]
     assert "高鞭腿" in cap_ambig["tags"]
     assert "高鞭腿" in cap_ambig["summary_zh"]
 
-    # 3. Full ingest + FTS5 Chinese search for "高鞭腿"
+    # 3. Full ingest + FTS5 Chinese search for "高鞭腿" + source_foot_contacts propagation
     summary = ingest_directory(raw_dir, lib_dir)
     assert summary.ingested_clips == 1
     assert summary.errors == []
@@ -697,6 +700,12 @@ def test_kimodo_npz_reads_soma77_metadata_and_prefers_local_rot_xyzw(tmp_path: P
         fts_hits = store.search_fts("高鞭腿", limit=5)
         assert fts_hits
         assert fts_hits[0][0] == rec.clip_id
+        loaded = load_clip(lib_dir / rec.file_path)
+        assert loaded.foot_contact.shape == (loaded.num_frames, 2)
+        assert loaded.foot_contact[0, 0] == 1 and loaded.foot_contact[0, 1] == 0
+        assert loaded.foot_contact[-1, 0] == 0 and loaded.foot_contact[-1, 1] == 1
+        assert loaded.metadata["motion_type"] == rec.motion_type
+        assert "is_loopable" in loaded.metadata
 
 
 def test_kimodo_npz_handles_malformed_metadata_json(tmp_path: Path) -> None:
@@ -816,3 +825,75 @@ def test_ingest_streaming_workers_and_incremental_skip(tmp_path: Path) -> None:
     assert summary2.skipped_existing == 8
     assert summary2.pairs_created == 0
     assert summary2.errors == []
+
+
+def test_soma77_is_in_place_propagates_to_record_and_clip_metadata(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "ambig_raw"
+    lib_dir = tmp_path / "ambig_lib"
+    raw_dir.mkdir()
+
+    # Displacement 0.28m is inside the [0.15, 0.35]m ambiguous range (kinematic heuristic says root_motion)
+    # while soma77_meta explicitly marks is_in_place=True.
+    _write_synthetic_soma77_npz(
+        raw_dir / "guard_step.npz",
+        n_frames=31,
+        fps=30.0,
+        dz_total=0.28,
+        metadata_json={
+            "schema_version": "soma77_v1",
+            "videoref3d_category": "combat_block",
+            "videoref3d_category_exact": True,
+            "is_in_place": True,
+            "is_pose": False,
+        },
+    )
+
+    summary = ingest_directory(raw_dir, lib_dir)
+    assert summary.ingested_clips == 1
+    assert summary.errors == []
+
+    with MotionStore(lib_dir / "index.sqlite") as store:
+        rec = store.get_clip(summary.clip_ids[0])
+        assert rec is not None
+        assert rec.motion_type == "in_place"
+        clip = load_clip(lib_dir / rec.file_path)
+        assert clip.metadata["motion_type"] == "in_place"
+        assert clip.metadata["is_loopable"] == rec.is_loopable
+
+
+def test_ingest_duplicate_files_same_batch_and_case_collision(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "dup_raw"
+    lib_dir = tmp_path / "dup_lib"
+    (raw_dir / "sub1").mkdir(parents=True)
+    (raw_dir / "sub2").mkdir(parents=True)
+
+    # Identical bytes in different subdirs with case-only stem collision
+    first = _write_synthetic_soma77_npz(
+        raw_dir / "sub1" / "Kick.npz",
+        n_frames=24,
+        dz_total=0.4,
+        left_arm_angle_rad=0.7,
+    )
+    (raw_dir / "sub2" / "kick.npz").write_bytes(first.read_bytes())
+
+    # Identical 1-frame poses in the same batch must BOTH count as skipped_poses, not skipped_existing
+    pose1 = _write_synthetic_soma77_npz(
+        raw_dir / "sub1" / "IdlePose.npz",
+        n_frames=1,
+        metadata_json={"schema_version": "soma77_v1", "is_pose": True},
+    )
+    (raw_dir / "sub2" / "IdlePose.npz").write_bytes(pose1.read_bytes())
+
+    summary = ingest_directory(raw_dir, lib_dir, workers=2)
+    assert summary.total_files == 4
+    assert summary.ingested_clips == 1
+    assert summary.skipped_existing == 1
+    assert summary.skipped_poses == 2
+    assert summary.errors == []
+
+    with MotionStore(lib_dir / "index.sqlite") as store:
+        assert store.count_clips() == 1
+        rec = store.get_clip(summary.clip_ids[0])
+        assert rec is not None
+        clip = load_clip(lib_dir / rec.file_path)
+        assert clip.num_frames >= 2

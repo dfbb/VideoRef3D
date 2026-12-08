@@ -4,16 +4,20 @@ config.yaml
 .env.*
 !.env.example
 
-# Local runtime & large media
-motion_lib/raw_fbx/
-motion_lib/clips/
-motion_lib/*.sqlite
-motion_lib/*.sqlite-*
-motion_lib/embeddings.npy
-motion_lib/embedding_ids.json
+# Local runtime, 3D models & motion assets (keep assets/rig_profiles/*.json only)
+motion_lib/
+assets/mannequins/
+assets/motion_data/
 exports/
 projects/
-assets/motion_data/
+*.glb
+*.gltf
+*.fbx
+*.bvh
+*.npz
+*.iMotion
+*.rlMotion
+*.mp4
 
 # Python
 .venv/

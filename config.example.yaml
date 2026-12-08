@@ -1,6 +1,7 @@
 # VideoRef3D LLM 配置文件模板 — 复制为根目录 config.yaml 并填入真实密钥
 # 注意：config.yaml 已在 .gitignore 中排除，严禁提交到 Git
-# 可选字段 thinking: max（高推理档）或 none（默认用于低成本快速镜头规划）
+# 可选字段 thinking: none / minimal / low / medium / high / xhigh / max（默认 none 用于低成本快速镜头规划）
+# llm_auth_token 支持直接填写密钥，或使用 ${ENV_VAR} / 裸环境变量名从环境变量解析
 - llm_model: deepseek-flash
   llm_base_url: https://api.deepseek.com/
   llm_auth_token: REPLACE_WITH_YOUR_API_KEY

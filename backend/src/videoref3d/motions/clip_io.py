@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -134,8 +136,22 @@ def save_clip(
     if clip.exit_feat is not None:
         payload["exit_feat"] = np.asarray(clip.exit_feat, dtype=np.float16)
 
-    with out_path.open("wb") as fh:
-        np.savez(fh, **payload)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=out_path.parent,
+            prefix=f".{out_path.stem}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            np.savez(fh, **payload)
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
     return out_path
 
 
