@@ -346,7 +346,7 @@ export const LeftDrawer: React.FC<LeftDrawerProps> = ({
           className="flex-1 h-7 px-2.5 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-700/80 text-[11px] text-zinc-200 flex items-center justify-center gap-1.5 transition-colors"
         >
           <Search className="w-3.5 h-3.5 text-blue-400" />
-          <span>Motion Library (FBX)</span>
+          <span>Motion Library</span>
         </button>
       </div>
 

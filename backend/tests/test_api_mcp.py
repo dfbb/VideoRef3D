@@ -888,25 +888,26 @@ def test_cli_help_and_init_starters(tmp_path: Path, capsys: pytest.CaptureFixtur
     """Verifies CLI subcommand parsing, --help, native --check, init-starters, and rule captioning."""
     parser = build_parser()
     assert parser.parse_args(["serve", "--port", "9000", "--workspace", str(tmp_path)]).port == 9000
-    assert (
-        parser.parse_args(
-            [
-                "ingest",
-                str(tmp_path),
-                "--extractor",
-                "blender-ssh",
-                "--ssh-host",
-                "dfbb@mac-host",
-                "--precision",
-                "fp32",
-                "--pair-rules",
-                "none",
-                "--force",
-                "--check",
-            ]
-        ).extractor
-        == "blender-ssh"
+    parsed_ingest = parser.parse_args(
+        [
+            "ingest",
+            str(tmp_path),
+            "--precision",
+            "fp32",
+            "--pair-rules",
+            "none",
+            "--workers",
+            "2",
+            "--include-poses",
+            "--force",
+            "--check",
+        ]
     )
+    assert parsed_ingest.precision == "fp32"
+    assert parsed_ingest.workers == 2
+    assert parsed_ingest.include_poses is True
+    assert parsed_ingest.force is True
+    assert parsed_ingest.check is True
     assert parser.parse_args(["caption", "--mode", "rule", "--batch-size", "25"]).batch_size == 25
     assert parser.parse_args(["mcp", "--offline", "scene.vref.json"]).offline == Path("scene.vref.json")
     assert parser.parse_args(["pack-mannequin", "--out", "m.glb"]).out == Path("m.glb")
@@ -918,10 +919,15 @@ def test_cli_help_and_init_starters(tmp_path: Path, capsys: pytest.CaptureFixtur
     for cmd_name in ("serve", "ingest", "caption", "mcp", "pack-mannequin", "init-starters"):
         assert cmd_name in help_text
 
-    # Safe local native --check (zero SSH)
-    rc_chk = cli_main(["ingest", "--extractor", "native", "--check"])
+    # Safe local native --check (zero external DCC)
+    rc_chk = cli_main(["ingest", "--check"])
     assert rc_chk == 0
-    assert json.loads(capsys.readouterr().out)["ok"] is True
+    chk_payload = json.loads(capsys.readouterr().out)
+    assert chk_payload["ok"] is True
+    assert chk_payload["mode"] == "native"
+    for ext in (".npz", ".bvh", ".glb", ".gltf"):
+        assert ext in chk_payload["formats"]
+    assert chk_payload["rig_profiles"] >= 1
 
     # init-starters into tmp_path
     lib_dir = tmp_path / "starter_lib"

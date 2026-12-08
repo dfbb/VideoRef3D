@@ -1,16 +1,14 @@
-"""Pluggable offline motion extractors (Blender/SSH, FBX2glTF, BVH, glTF/GLB, Kimodo & SMPL-X NPZ)."""
+"""Native offline motion extractors (BVH, glTF/GLB, Kimodo & SMPL-X NPZ)."""
 
 from __future__ import annotations
 
 import base64
 import json
 import math
-import shutil
-import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
-from typing import Any, Literal, Protocol
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -342,46 +340,6 @@ _AXIS_VECTORS: dict[str, np.ndarray] = {
     "Z": np.array([0.0, 0.0, 1.0], dtype=np.float64),
 }
 
-_DEFAULT_VM_ROOT = Path("/Sites/tmp/VideoRef3D")
-_DEFAULT_HOST_ROOT = Path("/Users/dfbb/Sites/tmp/VideoRef3D")
-
-
-def _default_blender_script() -> Path:
-    return Path(__file__).resolve().parents[4] / "scripts" / "extract_fbx_blender.py"
-
-
-class SubprocessRunner(Protocol):
-    """Injectable subprocess callable protocol for offline/mocked testing."""
-
-    def __call__(
-        self,
-        args: Sequence[str],
-        *,
-        capture_output: bool = True,
-        text: bool = True,
-        check: bool = False,
-        timeout: float | None = None,
-    ) -> subprocess.CompletedProcess[str]: ...
-
-
-def map_vm_to_host_path(path: Path | str, vm_root: Path | str, host_root: Path | str) -> str:
-    """Translate a Linux VM path inside ``vm_root`` to its shared macOS host POSIX path.
-
-    Resolves ``..`` segments and symlinks before checking containment. Raises
-    ``ValueError`` if ``path`` escapes ``vm_root``.
-    """
-    resolved_path = Path(path).resolve()
-    resolved_vm_root = Path(vm_root).resolve()
-    try:
-        rel = resolved_path.relative_to(resolved_vm_root)
-    except ValueError as exc:
-        raise ValueError(
-            f"Path {resolved_path} is outside vm_root {resolved_vm_root}; "
-            "cannot map to shared host_root"
-        ) from exc
-    host_base = PurePosixPath(str(host_root).replace("\\", "/"))
-    return str(host_base.joinpath(*rel.parts)) if rel.parts else str(host_base)
-
 
 def _infer_unit_scale(height_hint: float) -> float:
     h = abs(float(height_hint))
@@ -409,442 +367,6 @@ def _build_canonical_rest_pos(
         elif name == "Neck2":
             out[i] = np.array([0.0, 0.077, 0.023], dtype=np.float32)
     return out
-
-
-def _coerce_initial_transform(raw_tf: Any) -> dict[str, float] | None:
-    if not isinstance(raw_tf, Mapping):
-        return None
-    dx = float(raw_tf.get("dx", 0.0))
-    dy = float(raw_tf.get("dy", 0.0))
-    dz = float(raw_tf.get("dz", 0.0))
-    dyaw = float(raw_tf.get("dyaw_deg", raw_tf.get("dyaw", 0.0)))
-    return {"dx": dx, "dy": dy, "dz": dz, "dyaw_deg": dyaw}
-
-
-def _dict_to_raw_motion(
-    payload: Mapping[str, Any],
-    entry: Mapping[str, Any] | None = None,
-) -> RawSkeletonMotion:
-    meta_entry = entry or {}
-    bone_names = [str(b) for b in payload["bone_names"]]
-    parent_indices = [int(p) for p in payload["parent_indices"]]
-    n_bones = len(bone_names)
-
-    local_rot = np.asarray(payload["local_rot_xyzw"], dtype=np.float32)
-    root_pos = np.asarray(payload["root_pos"], dtype=np.float32)
-    if local_rot.ndim != 3 or local_rot.shape[1:] != (n_bones, 4):
-        raise ValueError(f"Expected local_rot_xyzw (T, {n_bones}, 4), got {local_rot.shape}")
-    if root_pos.ndim != 2 or root_pos.shape != (local_rot.shape[0], 3):
-        raise ValueError(f"Expected root_pos ({local_rot.shape[0]}, 3), got {root_pos.shape}")
-
-    if "rest_local_pos" in payload:
-        rest_pos = np.asarray(payload["rest_local_pos"], dtype=np.float32)
-    else:
-        rest_pos = _build_canonical_rest_pos(bone_names)
-    if "rest_local_rot_xyzw" in payload:
-        rest_rot = np.asarray(payload["rest_local_rot_xyzw"], dtype=np.float32)
-    else:
-        rest_rot = q_identity((n_bones,), dtype=np.float32)
-
-    fps = float(payload.get("fps", 24.0))
-    root_scale = float(payload.get("root_scale", 1.0))
-    name = str(payload.get("name") or meta_entry.get("action_name") or "Default")
-    arm_idx = int(payload.get("armature_index", meta_entry.get("armature_index", 0)))
-    source_file = str(meta_entry.get("source_file") or payload.get("source_file") or "")
-    vm_path = str(meta_entry.get("vm_path") or payload.get("vm_path") or "")
-    up_axis = payload.get("up_axis")
-    up_axis_str = str(up_axis) if up_axis is not None else None
-
-    metadata: dict[str, Any] = {}
-    if isinstance(payload.get("metadata"), Mapping):
-        metadata.update(payload["metadata"])
-    metadata["action_name"] = name
-    metadata["armature_index"] = arm_idx
-    if vm_path:
-        metadata["source_path"] = vm_path
-    arm_name = payload.get("armature_name") or meta_entry.get("armature_name")
-    if arm_name:
-        metadata["armature_name"] = str(arm_name)
-    init_tf = _coerce_initial_transform(
-        payload.get("initial_transform") or meta_entry.get("initial_transform")
-    )
-    if init_tf is not None:
-        metadata["initial_transform"] = init_tf
-
-    return RawSkeletonMotion(
-        name=name,
-        fps=fps,
-        bone_names=bone_names,
-        parent_indices=parent_indices,
-        rest_local_pos=rest_pos,
-        rest_local_rot_xyzw=q_normalize(rest_rot).astype(np.float32),
-        local_rot_xyzw=q_normalize(local_rot).astype(np.float32),
-        root_pos=root_pos,
-        root_scale=root_scale,
-        source_file=source_file,
-        armature_index=arm_idx,
-        up_axis=up_axis_str,
-        metadata=metadata,
-    )
-
-
-def _load_blender_payload(payload_path: Path, entry: Mapping[str, Any]) -> RawSkeletonMotion:
-    if payload_path.suffix.lower() == ".json":
-        data = json.loads(payload_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError(f"Expected JSON object in {payload_path}")
-        return _dict_to_raw_motion(data, entry)
-
-    if payload_path.suffix.lower() == ".npz":
-        with np.load(payload_path, allow_pickle=False) as z:
-            meta_raw = str(z["metadata_json"].item()) if "metadata_json" in z else "{}"
-            meta = json.loads(meta_raw) if meta_raw else {}
-            payload: dict[str, Any] = {
-                "name": meta.get("name") or entry.get("action_name") or payload_path.stem,
-                "armature_index": meta.get("armature_index", entry.get("armature_index", 0)),
-                "armature_name": meta.get("armature_name", entry.get("armature_name", "")),
-                "source_file": meta.get("source_file", entry.get("source_file", "")),
-                "vm_path": meta.get("vm_path", entry.get("vm_path", "")),
-                "up_axis": meta.get("up_axis"),
-                "initial_transform": meta.get("initial_transform") or entry.get("initial_transform"),
-                "bone_names": [str(x) for x in z["bone_names"].tolist()],
-                "parent_indices": [int(x) for x in z["parent_indices"].tolist()],
-                "rest_local_pos": np.asarray(z["rest_local_pos"], dtype=np.float32),
-                "rest_local_rot_xyzw": np.asarray(z["rest_local_rot_xyzw"], dtype=np.float32),
-                "local_rot_xyzw": np.asarray(z["local_rot_xyzw"], dtype=np.float32),
-                "root_pos": np.asarray(z["root_pos"], dtype=np.float32),
-                "fps": float(z["fps"].item()) if "fps" in z else 24.0,
-                "root_scale": float(z["root_scale"].item()) if "root_scale" in z else 1.0,
-            }
-            return _dict_to_raw_motion(payload, entry)
-
-    raise ValueError(f"Unsupported Blender payload file extension: {payload_path}")
-
-
-class BlenderExtractor:
-    """Batch FBX extractor running headless Blender locally or over SSH (``blender-ssh``)."""
-
-    def __init__(
-        self,
-        mode: Literal["blender", "blender-ssh"] = "blender-ssh",
-        ssh_host: str = "dfbb@mac-host",
-        blender_bin: str = "blender",
-        vm_root: Path = _DEFAULT_VM_ROOT,
-        host_root: Path = _DEFAULT_HOST_ROOT,
-        script_path: Path | None = None,
-        runner: SubprocessRunner | None = None,
-        timeout: float = 600.0,
-    ) -> None:
-        if mode not in ("blender", "blender-ssh"):
-            raise ValueError(f"Unsupported BlenderExtractor mode {mode!r}")
-        self.mode: Literal["blender", "blender-ssh"] = mode
-        self.ssh_host = ssh_host
-        self.blender_bin = blender_bin
-        self.vm_root = Path(vm_root)
-        self.host_root = Path(host_root)
-        self._explicit_script = script_path is not None
-        self.script_path = Path(script_path) if script_path is not None else _default_blender_script()
-        self.runner: SubprocessRunner = runner if runner is not None else subprocess.run
-        self.timeout = float(timeout)
-
-    def _run(self, cmd: list[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
-        return self.runner(
-            cmd,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=self.timeout if timeout is None else timeout,
-        )
-
-    def _resolve_script_arg(self, work_dir: Path) -> str:
-        if self.mode == "blender":
-            return str(self.script_path.resolve())
-        try:
-            return map_vm_to_host_path(self.script_path, self.vm_root, self.host_root)
-        except ValueError:
-            if self._explicit_script:
-                raise
-            # Default repository script outside a custom vm_root (e.g. isolated workspace/tmp_path):
-            # stage a copy inside work_dir on the shared mount so the remote host can execute it.
-            staged = work_dir / "extract_fbx_blender.py"
-            if self.script_path.is_file():
-                shutil.copy2(self.script_path, staged)
-            return map_vm_to_host_path(staged, self.vm_root, self.host_root)
-
-    def check_environment(self) -> dict[str, Any]:
-        """Probe Blender version and shared mount availability without mutating files."""
-        vm_exists = self.vm_root.is_dir()
-        script_exists = self.script_path.is_file()
-        ver_cmd = (
-            ["ssh", self.ssh_host, self.blender_bin, "--version"]
-            if self.mode == "blender-ssh"
-            else [self.blender_bin, "--version"]
-        )
-        try:
-            ver_proc = self._run(ver_cmd, timeout=30.0)
-        except OSError as exc:
-            return {
-                "ok": False,
-                "mode": self.mode,
-                "ssh_host": self.ssh_host if self.mode == "blender-ssh" else None,
-                "blender_version": "",
-                "vm_root_exists": vm_exists,
-                "host_root_exists": False if self.mode == "blender-ssh" else vm_exists,
-                "script_exists": script_exists,
-                "error": str(exc),
-            }
-
-        first_line = (ver_proc.stdout or "").strip().splitlines()
-        blender_version = first_line[0].strip() if first_line else ""
-        if ver_proc.returncode != 0:
-            err = (ver_proc.stderr or ver_proc.stdout or f"exit code {ver_proc.returncode}").strip()
-            return {
-                "ok": False,
-                "mode": self.mode,
-                "ssh_host": self.ssh_host if self.mode == "blender-ssh" else None,
-                "blender_version": blender_version,
-                "vm_root_exists": vm_exists,
-                "host_root_exists": False if self.mode == "blender-ssh" else vm_exists,
-                "script_exists": script_exists,
-                "error": err,
-            }
-
-        host_exists = vm_exists
-        host_err: str | None = None
-        if self.mode == "blender-ssh":
-            host_path = str(PurePosixPath(str(self.host_root).replace("\\", "/")))
-            probe_proc = self._run(["ssh", self.ssh_host, "test", "-d", host_path], timeout=30.0)
-            host_exists = probe_proc.returncode == 0
-            if not host_exists:
-                host_err = (probe_proc.stderr or f"Remote host_root missing: {host_path}").strip()
-
-        ok = bool(blender_version or ver_proc.returncode == 0) and vm_exists and host_exists and script_exists
-        return {
-            "ok": ok,
-            "mode": self.mode,
-            "ssh_host": self.ssh_host if self.mode == "blender-ssh" else None,
-            "blender_version": blender_version,
-            "vm_root_exists": vm_exists,
-            "host_root_exists": host_exists,
-            "script_exists": script_exists,
-            "error": host_err,
-        }
-
-    def extract_batch(
-        self,
-        fbx_paths: list[Path],
-        work_dir: Path,
-        batch_size: int = 32,
-    ) -> tuple[list[RawSkeletonMotion], list[dict[str, Any]]]:
-        """Extract raw skeleton motions for a list of FBX files in batched Blender invocations."""
-        if batch_size <= 0:
-            raise ValueError(f"batch_size must be positive, got {batch_size}")
-        if not fbx_paths:
-            return [], []
-
-        work_root = Path(work_dir)
-        work_root.mkdir(parents=True, exist_ok=True)
-        script_arg = self._resolve_script_arg(work_root)
-
-        motions: list[RawSkeletonMotion] = []
-        errors: list[dict[str, Any]] = []
-
-        for chunk_idx in range(0, len(fbx_paths), batch_size):
-            chunk = [Path(p) for p in fbx_paths[chunk_idx : chunk_idx + batch_size]]
-            batch_no = chunk_idx // batch_size
-            chunk_out = work_root / f"batch_{batch_no:04d}"
-            chunk_out.mkdir(parents=True, exist_ok=True)
-            manifest_path = work_root / f"manifest_{batch_no:04d}.json"
-
-            manifest_entries: list[dict[str, str]] = []
-            for fp in chunk:
-                resolved = fp.resolve()
-                mapped = (
-                    map_vm_to_host_path(resolved, self.vm_root, self.host_root)
-                    if self.mode == "blender-ssh"
-                    else str(resolved)
-                )
-                manifest_entries.append(
-                    {
-                        "path": mapped,
-                        "vm_path": str(resolved),
-                        "source_file": fp.name,
-                    }
-                )
-            manifest_path.write_text(
-                json.dumps({"files": manifest_entries}, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-
-            manifest_arg = (
-                map_vm_to_host_path(manifest_path, self.vm_root, self.host_root)
-                if self.mode == "blender-ssh"
-                else str(manifest_path.resolve())
-            )
-            out_arg = (
-                map_vm_to_host_path(chunk_out, self.vm_root, self.host_root)
-                if self.mode == "blender-ssh"
-                else str(chunk_out.resolve())
-            )
-
-            blender_cmd = [
-                self.blender_bin,
-                "--background",
-                "--python",
-                script_arg,
-                "--",
-                "--manifest",
-                manifest_arg,
-                "--out-dir",
-                out_arg,
-            ]
-            cmd = ["ssh", self.ssh_host, *blender_cmd] if self.mode == "blender-ssh" else blender_cmd
-
-            try:
-                proc = self._run(cmd)
-            except OSError as exc:
-                for entry in manifest_entries:
-                    errors.append(
-                        {
-                            "source_file": entry["source_file"],
-                            "vm_path": entry["vm_path"],
-                            "action_name": "",
-                            "armature_index": 0,
-                            "error": f"Blender launch failed: {exc}",
-                        }
-                    )
-                continue
-
-            summary_path = chunk_out / "batch_summary.json"
-            if summary_path.is_file():
-                try:
-                    summary = json.loads(summary_path.read_text(encoding="utf-8"))
-                except ValueError as exc:
-                    for entry in manifest_entries:
-                        errors.append(
-                            {
-                                "source_file": entry["source_file"],
-                                "vm_path": entry["vm_path"],
-                                "action_name": "",
-                                "armature_index": 0,
-                                "error": f"Invalid batch_summary.json: {exc}",
-                            }
-                        )
-                    continue
-
-                reported_errors: set[str] = set()
-                for err in summary.get("errors", ()):
-                    src = str(err.get("source_file", ""))
-                    vmp = str(err.get("vm_path", ""))
-                    reported_errors.add(vmp or src)
-                    errors.append(
-                        {
-                            "source_file": src,
-                            "vm_path": vmp,
-                            "action_name": str(err.get("action_name", "")),
-                            "armature_index": int(err.get("armature_index", 0)),
-                            "error": str(err.get("error") or err.get("error_message") or "unknown error"),
-                        }
-                    )
-
-                succeeded_files: set[str] = set()
-                for out_entry in summary.get("outputs", ()):
-                    src = str(out_entry.get("source_file", ""))
-                    vmp = str(out_entry.get("vm_path", ""))
-                    act = str(out_entry.get("action_name", ""))
-                    arm_idx = int(out_entry.get("armature_index", 0))
-                    try:
-                        if "bone_names" in out_entry:
-                            raw_motion = _dict_to_raw_motion(out_entry, out_entry)
-                        else:
-                            pf_raw = str(out_entry["payload_file"])
-                            pf = Path(pf_raw)
-                            if not pf.is_absolute():
-                                pf = chunk_out / pf
-                            raw_motion = _load_blender_payload(pf, out_entry)
-                        motions.append(raw_motion)
-                        succeeded_files.add(vmp or src)
-                    except Exception as exc:  # noqa: BLE001
-                        errors.append(
-                            {
-                                "source_file": src,
-                                "vm_path": vmp,
-                                "action_name": act,
-                                "armature_index": arm_idx,
-                                "error": f"Failed loading extracted payload: {exc}",
-                            }
-                        )
-
-                if proc.returncode != 0:
-                    stderr_msg = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-                    for entry in manifest_entries:
-                        key = entry["vm_path"] or entry["source_file"]
-                        if key not in succeeded_files and key not in reported_errors:
-                            errors.append(
-                                {
-                                    "source_file": entry["source_file"],
-                                    "vm_path": entry["vm_path"],
-                                    "action_name": "",
-                                    "armature_index": 0,
-                                    "error": f"Blender exited with {proc.returncode}: {stderr_msg[:300]}",
-                                }
-                            )
-            else:
-                msg = (
-                    (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-                    if proc.returncode != 0
-                    else f"Missing batch_summary.json in {chunk_out}"
-                )
-                for entry in manifest_entries:
-                    errors.append(
-                        {
-                            "source_file": entry["source_file"],
-                            "vm_path": entry["vm_path"],
-                            "action_name": "",
-                            "armature_index": 0,
-                            "error": msg[:400],
-                        }
-                    )
-
-        return motions, errors
-
-
-class Fbx2GltfExtractor:
-    """Lightweight FBX extractor converting FBX -> GLB via ``FBX2glTF`` then delegating to glTF."""
-
-    def __init__(
-        self,
-        binary: str = "FBX2glTF",
-        runner: SubprocessRunner | None = None,
-        timeout: float = 120.0,
-    ) -> None:
-        self.binary = binary
-        self.runner: SubprocessRunner = runner if runner is not None else subprocess.run
-        self.timeout = float(timeout)
-        self._gltf = NativeGltfExtractor()
-
-    def extract_file(self, fbx_path: Path | str, work_dir: Path | str) -> list[RawSkeletonMotion]:
-        src = Path(fbx_path)
-        out_dir = Path(work_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out_glb = out_dir / f"{src.stem}.glb"
-        cmd = [self.binary, "--binary", "--input", str(src), "--output", str(out_glb)]
-        proc = self.runner(cmd, capture_output=True, text=True, check=False, timeout=self.timeout)
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-            raise RuntimeError(f"FBX2glTF failed on {src.name}: {err[:300]}")
-        if not out_glb.is_file():
-            # FBX2glTF sometimes appends .glb even when already present or strips it.
-            alt = out_dir / f"{src.stem}_out" / f"{src.stem}.glb"
-            if alt.is_file():
-                out_glb = alt
-            else:
-                raise FileNotFoundError(f"FBX2glTF did not emit expected GLB: {out_glb}")
-        motions = self._gltf.extract_file(out_glb)
-        for m in motions:
-            m.source_file = src.name
-            m.metadata["source_path"] = str(src.resolve())
-        return motions
 
 
 @dataclass
@@ -1369,14 +891,14 @@ class KimodoNpzExtractor:
                     raw_fps = float(np.asarray(z[fk]).reshape(-1)[0])
                     break
 
-            # Identify rotation array and infer joint count
+            # Identify rotation array and infer joint count (prefer quaternions over 3x3 matrices)
             rot_kind: str | None = None
             rot_arr: np.ndarray | None = None
             for rk in (
-                "local_rot_mats",
                 "local_rot_xyzw",
                 "local_rotations",
                 "local_rot_wxyz",
+                "local_rot_mats",
                 "global_rot_mats",
                 "global_rot_xyzw",
             ):
@@ -1466,6 +988,42 @@ class KimodoNpzExtractor:
             up_axis = str(z["up_axis"].item()) if "up_axis" in keys else "Y"
             root_scale = float(z["root_scale"].item()) if "root_scale" in keys else 1.0
 
+            soma77_meta: dict[str, Any] | None = None
+            if "metadata_json" in keys:
+                try:
+                    raw_meta_arr = z["metadata_json"]
+                    raw_meta_val = raw_meta_arr.item() if raw_meta_arr.ndim == 0 else None
+                    if isinstance(raw_meta_val, bytes):
+                        raw_meta_val = raw_meta_val.decode("utf-8")
+                    if isinstance(raw_meta_val, str):
+                        parsed_meta = json.loads(raw_meta_val)
+                        if isinstance(parsed_meta, dict):
+                            soma77_meta = parsed_meta
+                except (ValueError, TypeError, UnicodeDecodeError):
+                    soma77_meta = None
+
+            source_foot_contacts: np.ndarray | None = None
+            if "foot_contacts" in keys:
+                fc_arr = np.asarray(z["foot_contacts"], dtype=np.float32)
+                if fc_arr.ndim == 2 and fc_arr.shape[0] == t_len:
+                    if fc_arr.shape[1] == 4:
+                        left_fc = np.max(fc_arr[:, 0:2], axis=1)
+                        right_fc = np.max(fc_arr[:, 2:4], axis=1)
+                        source_foot_contacts = np.stack((left_fc, right_fc), axis=1).astype(np.float32)
+                    elif fc_arr.shape[1] == 2:
+                        source_foot_contacts = fc_arr.astype(np.float32)
+
+        metadata: dict[str, Any] = {
+            "action_name": npz_path.stem,
+            "armature_index": 0,
+            "source_path": str(npz_path.resolve()),
+            "format": "kimodo_npz",
+        }
+        if soma77_meta is not None:
+            metadata["soma77_meta"] = soma77_meta
+        if source_foot_contacts is not None:
+            metadata["source_foot_contacts"] = source_foot_contacts
+
         return [
             RawSkeletonMotion(
                 name=npz_path.stem,
@@ -1480,12 +1038,7 @@ class KimodoNpzExtractor:
                 source_file=npz_path.name,
                 armature_index=0,
                 up_axis=up_axis,
-                metadata={
-                    "action_name": npz_path.stem,
-                    "armature_index": 0,
-                    "source_path": str(npz_path.resolve()),
-                    "format": "kimodo_npz",
-                },
+                metadata=metadata,
             )
         ]
 
@@ -1688,26 +1241,17 @@ class SmplxNpzExtractor:
                     )
                 ]
 
-            has_person_keys = "person1" in keys or "person2" in keys
-
-        # Case 3: Multi-person object dict arrays (Interact2Ar: person1={...}, person2={...})
-        if has_person_keys:
-            with np.load(npz_path, allow_pickle=True) as z_obj:
-                top_fps_obj = 30.0
-                for fk in ("mocap_frame_rate", "mocap_framerate", "fps", "frame_rate"):
-                    if fk in z_obj.files:
-                        fv = float(np.asarray(z_obj[fk]).reshape(-1)[0])
-                        if fv > 0 and math.isfinite(fv):
-                            top_fps_obj = fv
-                        break
-                person_keys = [k for k in sorted(z_obj.files) if k.startswith("person")]
+            # Case 3: Multi-person JSON-encoded entries (strictly allow_pickle=False)
+            if "person1" in keys or "person2" in keys:
+                person_keys = [k for k in sorted(keys) if k.startswith("person")]
                 motions: list[RawSkeletonMotion] = []
                 for arm_idx, pk in enumerate(person_keys):
-                    val = z_obj[pk]
-                    if isinstance(val, np.ndarray) and val.dtype == object and val.ndim == 0:
-                        item = val.item()
-                    elif isinstance(val, np.ndarray) and val.dtype.kind in ("U", "S") and val.ndim == 0:
-                        item = json.loads(str(val.item()))
+                    val = z[pk]
+                    if isinstance(val, np.ndarray) and val.dtype.kind in ("U", "S") and val.ndim == 0:
+                        raw_str = val.item()
+                        if isinstance(raw_str, bytes):
+                            raw_str = raw_str.decode("utf-8")
+                        item = json.loads(str(raw_str))
                     else:
                         raise ValueError(f"Unsupported SMPL-X multi-person entry {pk!r} in {npz_path}")
                     if not isinstance(item, Mapping):
@@ -1719,7 +1263,7 @@ class SmplxNpzExtractor:
                             source_file=npz_path.name,
                             source_path=source_path,
                             armature_index=arm_idx,
-                            default_fps=top_fps_obj,
+                            default_fps=top_fps,
                         )
                     )
                 if motions:

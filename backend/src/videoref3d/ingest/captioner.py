@@ -15,6 +15,9 @@ from videoref3d.schema.constants import ACTION_CATEGORIES
 _VALID_CATEGORIES: frozenset[str] = frozenset(ACTION_CATEGORIES)
 
 _SEP_RE = re.compile(r"[/\\_\-.\s]+")
+_DECODED_SEP_RE = re.compile(r"[/\\_\-\s]+")
+_DECODED_EXT_RE = re.compile(r"\.[A-Za-z0-9]{2,10}$")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]+")
 _CAMEL_1_RE = re.compile(r"([a-z0-9])([A-Z])")
 _CAMEL_2_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _VERSION_RE = re.compile(r"^v\d+$", re.IGNORECASE)
@@ -267,6 +270,19 @@ _TOKEN_ZH_EXTRA: dict[str, str] = {
     "grapple": "擒拿",
     "knee": "膝击",
     "elbow": "肘击",
+    "counter": "反击",
+    "evade": "闪避",
+    "melee": "近身",
+    "unarmed": "徒手",
+}
+
+_TOKEN_ZH_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "roundhouse": ("鞭腿", "高鞭腿"),
+    "highkick": ("高踢", "高鞭腿"),
+    "punch": ("挥拳",),
+    "boxing": ("拳击", "挥拳"),
+    "unarmed": ("近身",),
+    "parry": ("格挡",),
 }
 
 _LIMB_ZH: dict[str, str] = {
@@ -305,6 +321,32 @@ def _split_tokens(text: str) -> list[str]:
         for part in expanded.split():
             if part:
                 out.append(part)
+    return out
+
+
+def _extract_decoded_zh_tokens(source_path_decoded: str) -> list[str]:
+    """Extract ordered, deduplicated Chinese stem and parent-dir tokens from ``source_path_decoded``."""
+    raw = source_path_decoded.strip()
+    if not raw:
+        return []
+    parts = [p.strip() for p in re.split(r"[/\\]+", raw) if p.strip()]
+    if not parts:
+        return []
+    stem_part = _DECODED_EXT_RE.sub("", parts[-1])
+    candidates: list[str] = [stem_part]
+    if len(parts) >= 2:
+        candidates.append(parts[-2])
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for segment in candidates:
+        for piece in _DECODED_SEP_RE.split(segment):
+            if not piece:
+                continue
+            for zh_run in _CJK_RE.findall(piece):
+                if zh_run and zh_run not in seen:
+                    seen.add(zh_run)
+                    out.append(zh_run)
     return out
 
 
@@ -403,9 +445,17 @@ def _infer_hand_pose(category: str) -> str:
     return "relaxed"
 
 
-def rule_caption_clip(filename: str, rel_dir: str, features: Mapping[str, Any]) -> dict[str, Any]:
+def rule_caption_clip(
+    filename: str,
+    rel_dir: str,
+    features: Mapping[str, Any],
+    *,
+    extra_meta: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Generate a zero-cost structured bilingual caption from path tokens and kinematic features.
 
+    Optionally consumes ``extra_meta["soma77_meta"]`` (from ``soma77_v1 .npz`` archives) to reuse
+    pre-labeled categories, tags, decoded Chinese path tokens, and ``is_in_place`` hints.
     Guaranteed to map ``category`` strictly into the 16 canonical ``ACTION_CATEGORIES``.
     """
     stem = Path(filename).name
@@ -414,11 +464,31 @@ def rule_caption_clip(filename: str, rel_dir: str, features: Mapping[str, Any]) 
     else:
         stem = Path(stem).stem
 
+    raw_soma = extra_meta.get("soma77_meta") if isinstance(extra_meta, Mapping) else None
+    soma77_meta: Mapping[str, Any] | None = raw_soma if isinstance(raw_soma, Mapping) else None
+
     dir_tokens = _split_tokens(rel_dir or "")
     file_tokens = _split_tokens(stem)
     all_tokens = [*dir_tokens, *file_tokens]
     tokens_lower = [t.lower() for t in all_tokens]
     file_lower = [t.lower() for t in file_tokens]
+
+    soma_raw_tags: list[str] = []
+    soma_tag_tokens_lower: list[str] = []
+    zh_source_tokens: list[str] = []
+    if soma77_meta is not None:
+        raw_tags = soma77_meta.get("tags")
+        if isinstance(raw_tags, (list, tuple)):
+            for item in raw_tags:
+                tag_str = str(item).strip()
+                if tag_str:
+                    soma_raw_tags.append(tag_str)
+                    soma_tag_tokens_lower.extend(t.lower() for t in _split_tokens(tag_str))
+        decoded_path = soma77_meta.get("source_path_decoded")
+        if isinstance(decoded_path, str) and decoded_path.strip():
+            zh_source_tokens = _extract_decoded_zh_tokens(decoded_path)
+
+    enriched_lower = [*tokens_lower, *soma_tag_tokens_lower]
 
     # Role detection (prefer filename tokens over parent folder)
     role = "neutral"
@@ -433,11 +503,16 @@ def rule_caption_clip(filename: str, rel_dir: str, features: Mapping[str, Any]) 
                 break
 
     category = _infer_category(tokens_lower, role, features)
+    if soma77_meta is not None:
+        meta_cat = str(soma77_meta.get("videoref3d_category") or "").strip()
+        meta_exact = bool(soma77_meta.get("videoref3d_category_exact", False))
+        if meta_cat in _VALID_CATEGORIES and (meta_exact or category in ("idle", "gesture")):
+            category = meta_cat
     if category not in _VALID_CATEGORIES:  # pragma: no cover - defensive invariant
         category = "idle"
 
-    token_set = set(tokens_lower)
-    limb = _infer_limb(tokens_lower, category)
+    token_set = set(enriched_lower)
+    limb = _infer_limb(enriched_lower, category)
 
     if token_set & _HIGH_TOKENS:
         height_level = "high"
@@ -459,12 +534,19 @@ def rule_caption_clip(filename: str, rel_dir: str, features: Mapping[str, Any]) 
     else:
         intensity = "medium"
 
-    # Motion type hint (combine explicit RM/IP token with kinematic feature)
+    # Motion type hint (combine explicit RM/IP token, kinematic feature, and soma77_meta.is_in_place)
     motion_type = str(features.get("motion_type", ""))
+    disp_m_val = features.get("displacement_m")
+    meta_in_place = soma77_meta.get("is_in_place") if soma77_meta is not None else None
     if "rm" in file_lower or "rootmotion" in file_lower:
         motion_tag = "root_motion"
     elif "ip" in file_lower or "inplace" in file_lower:
         motion_tag = "in_place"
+    elif isinstance(meta_in_place, bool) and (
+        motion_type not in ("root_motion", "in_place")
+        or (isinstance(disp_m_val, (int, float)) and 0.15 <= float(disp_m_val) <= 0.35)
+    ):
+        motion_tag = "in_place" if meta_in_place else "root_motion"
     elif motion_type in ("root_motion", "in_place"):
         motion_tag = motion_type
     else:
@@ -487,7 +569,7 @@ def rule_caption_clip(filename: str, rel_dir: str, features: Mapping[str, Any]) 
     # Style tokens
     styles_en: list[str] = []
     styles_zh: list[str] = []
-    for tok in tokens_lower:
+    for tok in enriched_lower:
         if tok in _STYLE_ZH and tok not in styles_en:
             styles_en.append(tok)
             zh = _STYLE_ZH[tok]
@@ -506,7 +588,7 @@ def rule_caption_clip(filename: str, rel_dir: str, features: Mapping[str, Any]) 
             tags.append(cleaned)
 
     _add_tag(category)
-    for tok in tokens_lower:
+    for tok in enriched_lower:
         if tok in _NOISE_TOKENS or _VERSION_RE.match(tok):
             continue
         if len(tok) == 1 and tok in ("l", "r"):
@@ -518,6 +600,18 @@ def rule_caption_clip(filename: str, rel_dir: str, features: Mapping[str, Any]) 
             _add_tag(_STYLE_ZH[tok])
         if tok in _TOKEN_ZH_EXTRA:
             _add_tag(_TOKEN_ZH_EXTRA[tok])
+        for syn in _TOKEN_ZH_SYNONYMS.get(tok, ()):
+            _add_tag(syn)
+    if "high" in token_set and "kick" in token_set:
+        _add_tag("高踢")
+        _add_tag("高鞭腿")
+    for raw_tag in soma_raw_tags:
+        low_tag = raw_tag.lower()
+        if low_tag in _NOISE_TOKENS or _VERSION_RE.match(low_tag):
+            continue
+        _add_tag(raw_tag)
+    for zh_tok in zh_source_tokens:
+        _add_tag(zh_tok)
 
     _add_tag(limb)
     _add_tag(_LIMB_ZH.get(limb, ""))
@@ -553,7 +647,12 @@ def rule_caption_clip(filename: str, rel_dir: str, features: Mapping[str, Any]) 
     height_zh = _HEIGHT_ZH[height_level] if height_level != "mid" else ""
     limb_zh = _LIMB_ZH.get(limb, "全身")
     mtype_zh = "位移根运动" if motion_tag == "root_motion" else "原地动作"
-    summary_zh = f"{role_zh}{style_zh}{height_zh}{_CATEGORY_ZH[category]}动作（{limb_zh}，{mtype_zh}）。"
+    base_zh = f"{role_zh}{style_zh}{height_zh}{_CATEGORY_ZH[category]}动作"
+    extra_zh_terms = [t for t in zh_source_tokens if t and t not in base_zh]
+    if extra_zh_terms:
+        summary_zh = f"{base_zh}：{'、'.join(extra_zh_terms[:3])}（{limb_zh}，{mtype_zh}）。"
+    else:
+        summary_zh = f"{base_zh}（{limb_zh}，{mtype_zh}）。"
 
     return {
         "title": title,
@@ -627,12 +726,15 @@ async def batch_llm_caption(
         filename = str(item.get("filename") or item.get("source_file") or cid)
         rel_dir = str(item.get("rel_dir") or "")
         features = item.get("features") if isinstance(item.get("features"), Mapping) else {}
+        extra_meta = item.get("extra_meta") if isinstance(item.get("extra_meta"), Mapping) else None
         if isinstance(item.get("rule_caption"), Mapping):
             fb = dict(item["rule_caption"])
             if fb.get("category") not in _VALID_CATEGORIES:
-                fb["category"] = rule_caption_clip(filename, rel_dir, features)["category"]
+                fb["category"] = rule_caption_clip(filename, rel_dir, features, extra_meta=extra_meta)[
+                    "category"
+                ]
         else:
-            fb = rule_caption_clip(filename, rel_dir, features)
+            fb = rule_caption_clip(filename, rel_dir, features, extra_meta=extra_meta)
         fallbacks[cid] = fb
         compact_inputs.append(
             {

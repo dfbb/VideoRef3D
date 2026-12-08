@@ -1069,7 +1069,7 @@ export const Inspector: React.FC<InspectorProps> = ({
             className="w-full h-7 px-2 rounded bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[11px] text-zinc-200 disabled:opacity-40 flex items-center justify-center gap-1.5"
           >
             <Search className="w-3 h-3 text-blue-400" />
-            Browse Full FBX Library...
+            Browse Motion Library...
           </button>
 
           {candidates.length > 0 && (

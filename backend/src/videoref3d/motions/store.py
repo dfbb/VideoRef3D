@@ -654,9 +654,22 @@ class MotionStore:
         clip_id: str,
         source_file: str = "",
     ) -> None:
+        self.record_ingest_runs([(file_sha256, action_name, int(armature_index), clip_id, source_file)])
+
+    def record_ingest_runs(
+        self,
+        runs: Sequence[tuple[str, str, int, str, str]],
+    ) -> None:
+        """Bulk-upsert ``(file_sha256, action_name, armature_index, clip_id, source_file)`` in one transaction."""
+        if not runs:
+            return
         now = _utc_now()
+        rows = [
+            (str(file_sha256), str(action_name), int(armature_index), str(clip_id), str(source_file), now)
+            for file_sha256, action_name, armature_index, clip_id, source_file in runs
+        ]
         with self._conn:
-            self._conn.execute(
+            self._conn.executemany(
                 """
                 INSERT INTO ingest_runs (
                     file_sha256, action_name, armature_index, clip_id, source_file, created_at
@@ -666,8 +679,15 @@ class MotionStore:
                     source_file=excluded.source_file,
                     created_at=excluded.created_at
                 """,
-                (file_sha256, action_name, int(armature_index), clip_id, source_file, now),
+                rows,
             )
+
+    def list_ingest_keys(self) -> set[tuple[str, str, int]]:
+        """Return all recorded ``(file_sha256, action_name, armature_index)`` keys in one query."""
+        rows = self._conn.execute(
+            "SELECT file_sha256, action_name, armature_index FROM ingest_runs"
+        ).fetchall()
+        return {(str(r[0]), str(r[1]), int(r[2])) for r in rows}
 
     def has_ingest_run(
         self,

@@ -1,18 +1,14 @@
-"""100% offline/mocked tests for Task 6 offline motion ingestion pipeline.
+"""100% offline/mocked tests for offline native motion ingestion pipeline.
 
-ZERO real ``ssh`` calls and ZERO real LLM HTTP calls.
+ZERO external DCC calls and ZERO real LLM HTTP calls.
 """
 
 from __future__ import annotations
 
 import base64
-import importlib.util
 import json
 import math
-import py_compile
-import subprocess
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -23,8 +19,6 @@ from scipy.spatial.transform import Rotation
 
 from videoref3d.ingest import (
     SOMA77_JOINT_NAMES,
-    BlenderExtractor,
-    Fbx2GltfExtractor,
     KimodoNpzExtractor,
     NativeBvhExtractor,
     NativeGltfExtractor,
@@ -33,7 +27,6 @@ from videoref3d.ingest import (
     detect_pairs,
     extract_kinematic_features,
     ingest_directory,
-    map_vm_to_host_path,
     rule_caption_clip,
 )
 from videoref3d.llm.config import LLMModelConfig
@@ -41,70 +34,80 @@ from videoref3d.llm.providers import LLMClient
 from videoref3d.motions.clip_io import MotionClip, compute_foot_contact, load_clip
 from videoref3d.motions.quat import q_from_axis_angle, q_identity, q_to_matrix
 from videoref3d.motions.retarget import detect_rig_profile, load_rig_profiles, retarget_raw_motion
-from videoref3d.motions.skeleton import VREF22_OFFSETS_NP, forward_kinematics
+from videoref3d.motions.skeleton import forward_kinematics
 from videoref3d.motions.store import ClipRecord, MotionStore
 from videoref3d.schema.constants import (
     ACTION_CATEGORIES,
     FPS,
     VREF22_HIP_HEIGHT_M,
     VREF22_INDEX,
-    VREF22_JOINTS,
-    VREF22_PARENTS,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SOMA77_BVH = REPO_ROOT / "assets" / "mannequins" / "kimodo_soma77" / "somaskel77_standard_tpose.bvh"
 XBOT_GLB = REPO_ROOT / "assets" / "mannequins" / "Xbot.glb"
-BLENDER_SCRIPT = REPO_ROOT / "scripts" / "extract_fbx_blender.py"
 
 
-def _make_vref22_rest_pos() -> np.ndarray:
-    pos = VREF22_OFFSETS_NP.copy().astype(np.float32)
-    pos[0] = np.array([0.0, VREF22_HIP_HEIGHT_M, 0.0], dtype=np.float32)
-    return pos
-
-
-def _make_vref22_payload(
+def _write_synthetic_soma77_npz(
+    path: Path,
     *,
-    name: str,
-    armature_index: int = 0,
-    armature_name: str = "Armature",
-    n_frames: int = 30,
+    n_frames: int = 31,
     fps: float = 30.0,
-    dx_total: float = 0.0,
     dz_total: float = 0.0,
-    initial_transform: dict[str, float] | None = None,
-    right_arm_pitch_rad: float = 0.0,
-) -> dict[str, Any]:
-    """Construct a valid Y-up vref22 skeleton JSON payload matching Blender extractor schema."""
-    rot = q_identity((n_frames, 22), dtype=np.float32)
-    if abs(right_arm_pitch_rad) > 1e-6:
-        mid = n_frames // 2
-        for t in range(n_frames):
-            w = math.exp(-((t - mid) ** 2) / 6.0)
-            rot[t, VREF22_INDEX["RightArm"]] = q_from_axis_angle(
-                np.array([0.0, 1.0, 0.0], dtype=np.float64),
-                right_arm_pitch_rad * w,
-            ).astype(np.float32)
-    root_pos = np.zeros((n_frames, 3), dtype=np.float32)
-    root_pos[:, 0] = np.linspace(0.0, dx_total, n_frames, dtype=np.float32)
-    root_pos[:, 1] = VREF22_HIP_HEIGHT_M
-    root_pos[:, 2] = np.linspace(0.0, dz_total, n_frames, dtype=np.float32)
-    return {
-        "name": name,
-        "armature_index": armature_index,
-        "armature_name": armature_name,
-        "fps": fps,
-        "up_axis": "Y",
-        "root_scale": 1.0,
-        "bone_names": list(VREF22_JOINTS),
-        "parent_indices": list(VREF22_PARENTS),
-        "rest_local_pos": _make_vref22_rest_pos().tolist(),
-        "rest_local_rot_xyzw": q_identity((22,), dtype=np.float32).tolist(),
-        "local_rot_xyzw": rot.tolist(),
-        "root_pos": root_pos.tolist(),
-        "initial_transform": initial_transform or {"dx": 0.0, "dy": 0.0, "dz": 0.0, "dyaw_deg": 0.0},
+    left_arm_angle_rad: float = 0.6,
+    right_arm_angle_rad: float = 0.0,
+    include_identity_mats: bool = False,
+    foot_contacts: np.ndarray | None = None,
+    metadata_json: str | dict[str, Any] | None = None,
+) -> Path:
+    q77 = q_identity((n_frames, 77), dtype=np.float32)
+    if abs(left_arm_angle_rad) > 1e-6:
+        angles = (
+            np.linspace(0.0, left_arm_angle_rad, n_frames, dtype=np.float64)
+            if n_frames > 1
+            else np.array([left_arm_angle_rad], dtype=np.float64)
+        )
+        q77[:, SOMA77_JOINT_NAMES.index("LeftArm")] = q_from_axis_angle(
+            np.array([0.0, 0.0, 1.0]), angles
+        ).astype(np.float32)
+    if abs(right_arm_angle_rad) > 1e-6:
+        angles_r = (
+            np.linspace(0.0, right_arm_angle_rad, n_frames, dtype=np.float64)
+            if n_frames > 1
+            else np.array([right_arm_angle_rad], dtype=np.float64)
+        )
+        q77[:, SOMA77_JOINT_NAMES.index("RightArm")] = q_from_axis_angle(
+            np.array([0.0, 1.0, 0.0]), angles_r
+        ).astype(np.float32)
+
+    trans = np.zeros((n_frames, 3), dtype=np.float32)
+    trans[:, 1] = VREF22_HIP_HEIGHT_M
+    if n_frames > 1:
+        trans[:, 2] = np.linspace(0.0, dz_total, n_frames, dtype=np.float32)
+
+    arrays: dict[str, Any] = {
+        "local_rot_xyzw": q77,
+        "root_positions": trans,
+        "fps": np.array(fps, dtype=np.float32),
+        "up_axis": np.array("Y"),
+        "root_scale": np.array(1.0, dtype=np.float32),
     }
+    if include_identity_mats:
+        arrays["local_rot_mats"] = np.broadcast_to(
+            np.eye(3, dtype=np.float32), (n_frames, 77, 3, 3)
+        ).copy()
+    if foot_contacts is not None:
+        arrays["foot_contacts"] = np.asarray(foot_contacts, dtype=np.float32)
+    if metadata_json is not None:
+        raw_str = (
+            json.dumps(metadata_json, ensure_ascii=False)
+            if isinstance(metadata_json, dict)
+            else str(metadata_json)
+        )
+        arrays["metadata_json"] = np.array(raw_str)
+
+    np.savez(path, **arrays)
+    return path
 
 
 def _make_clip(
@@ -142,221 +145,33 @@ def _make_clip(
     return MotionClip(clip_id=clip_id, fps=FPS, local_rot_xyzw=rot, root_pos=rp, foot_contact=fc)
 
 
-def test_path_mapping_vm_to_mac_host() -> None:
-    vm_root = Path("/Sites/tmp/VideoRef3D")
-    host_root = Path("/Users/dfbb/Sites/tmp/VideoRef3D")
+def test_ingest_skips_unsupported_fbx_and_processes_native_siblings(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw"
+    lib_dir = tmp_path / "lib"
+    raw_dir.mkdir()
 
-    mapped = map_vm_to_host_path(
-        Path("/Sites/tmp/VideoRef3D/motion_lib/raw_fbx/a.fbx"),
-        vm_root,
-        host_root,
-    )
-    assert mapped == "/Users/dfbb/Sites/tmp/VideoRef3D/motion_lib/raw_fbx/a.fbx"
+    (raw_dir / "dummy.fbx").write_bytes(b"LEGACY_BINARY_FBX")
+    _write_synthetic_soma77_npz(raw_dir / "walk_forward.npz", n_frames=24, dz_total=1.0)
 
-    # Root itself maps cleanly
-    assert map_vm_to_host_path(vm_root, vm_root, host_root) == "/Users/dfbb/Sites/tmp/VideoRef3D"
-
-    # Normalized internal '..' stays valid
-    normalized = map_vm_to_host_path(
-        Path("/Sites/tmp/VideoRef3D/motion_lib/sub/../raw_fbx/b.fbx"),
-        vm_root,
-        host_root,
-    )
-    assert normalized == "/Users/dfbb/Sites/tmp/VideoRef3D/motion_lib/raw_fbx/b.fbx"
-
-    # Paths outside vm_root or escaping via '..' must raise ValueError
-    with pytest.raises(ValueError, match="outside vm_root"):
-        map_vm_to_host_path(Path("/etc/passwd"), vm_root, host_root)
-    with pytest.raises(ValueError, match="outside vm_root"):
-        map_vm_to_host_path(Path("/Sites/tmp/VideoRef3D/../OtherRepo/c.fbx"), vm_root, host_root)
-    with pytest.raises(ValueError, match="outside vm_root"):
-        map_vm_to_host_path(Path("/Sites/tmp/VideoRef3D_evil/d.fbx"), vm_root, host_root)
-
-
-def test_mock_blender_ssh_multi_take_and_dual_armature(tmp_path: Path) -> None:
-    vm_root = tmp_path
-    host_root = Path("/Users/dfbb/Sites/tmp/VideoRef3D")
-    raw_dir = vm_root / "raw_fbx"
-    lib_dir = vm_root / "motion_lib"
-    raw_dir.mkdir(parents=True)
-
-    multi_take_fbx = raw_dir / "LocomotionPack.fbx"
-    dual_combat_fbx = raw_dir / "Duel_CrossVsBlock.fbx"
-    multi_take_fbx.write_bytes(b"MOCK_FBX_MULTI_TAKE_V1")
-    dual_combat_fbx.write_bytes(b"MOCK_FBX_DUAL_ARMATURE_V1")
-
-    recorded_cmds: list[list[str]] = []
-
-    def _host_to_vm(host_str: str) -> Path:
-        prefix = str(host_root).rstrip("/")
-        assert host_str.startswith(prefix), f"Expected host path under {prefix}, got {host_str}"
-        rel = host_str[len(prefix) :].lstrip("/")
-        return vm_root / rel
-
-    def fake_runner(
-        cmd: list[str],
-        *,
-        capture_output: bool = True,
-        text: bool = True,
-        check: bool = False,
-        timeout: float | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        recorded_cmds.append(list(cmd))
-        # Handle check_environment probes
-        if "--version" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, stdout="Blender 5.0.1\n  build date: 2026\n", stderr="")
-        if "test" in cmd and "-d" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-        # Verify exact ssh command shape:
-        # ssh dfbb@mac-host blender --background --python <host_script> -- --manifest <m> --out-dir <o>
-        assert cmd[:5] == ["ssh", "dfbb@mac-host", "blender", "--background", "--python"]
-        assert cmd[5].startswith(str(host_root))
-        assert cmd[5].endswith("extract_fbx_blender.py")
-        assert "--" in cmd
-        m_idx = cmd.index("--manifest") + 1
-        o_idx = cmd.index("--out-dir") + 1
-        manifest_vm = _host_to_vm(cmd[m_idx])
-        out_dir_vm = _host_to_vm(cmd[o_idx])
-        manifest = json.loads(manifest_vm.read_text(encoding="utf-8"))
-        files = manifest["files"]
-        assert len(files) == 2
-
-        outputs: list[dict[str, Any]] = []
-        for entry in files:
-            assert entry["path"].startswith(str(host_root))
-            src_name = entry["source_file"]
-            vm_path = entry["vm_path"]
-            if src_name == "LocomotionPack.fbx":
-                # 1 FBX -> 2 Takes (multi-take 1->N)
-                for take_name, dz in (("Walk_Forward", 1.6), ("Idle_Guard", 0.0)):
-                    p = _make_vref22_payload(name=take_name, armature_index=0, dz_total=dz, fps=30.0)
-                    pfile = f"{take_name}.json"
-                    (out_dir_vm / pfile).write_text(json.dumps(p), encoding="utf-8")
-                    outputs.append(
-                        {
-                            "source_file": src_name,
-                            "vm_path": vm_path,
-                            "action_name": take_name,
-                            "armature_index": 0,
-                            "armature_name": "HeroRig",
-                            "payload_file": pfile,
-                            "format": "json",
-                        }
-                    )
-            elif src_name == "Duel_CrossVsBlock.fbx":
-                # 1 FBX -> 2 Armatures (dual-skeleton combat pairing with world spawn transforms)
-                tf_atk = {"dx": 1.0, "dy": 0.0, "dz": 0.5, "dyaw_deg": 90.0}
-                tf_def = {"dx": 2.1, "dy": 0.0, "dz": 0.5, "dyaw_deg": -90.0}
-                p_atk = _make_vref22_payload(
-                    name="CrossCombo",
-                    armature_index=0,
-                    armature_name="Fighter_Atk",
-                    initial_transform=tf_atk,
-                    right_arm_pitch_rad=1.2,
-                )
-                p_def = _make_vref22_payload(
-                    name="CrossCombo",
-                    armature_index=1,
-                    armature_name="Fighter_Def",
-                    initial_transform=tf_def,
-                )
-                for arm_i, payload, aname, tf in (
-                    (0, p_atk, "Fighter_Atk", tf_atk),
-                    (1, p_def, "Fighter_Def", tf_def),
-                ):
-                    pfile = f"duel_arm{arm_i}.json"
-                    (out_dir_vm / pfile).write_text(json.dumps(payload), encoding="utf-8")
-                    outputs.append(
-                        {
-                            "source_file": src_name,
-                            "vm_path": vm_path,
-                            "action_name": "CrossCombo",
-                            "armature_index": arm_i,
-                            "armature_name": aname,
-                            "payload_file": pfile,
-                            "format": "json",
-                            "initial_transform": tf,
-                        }
-                    )
-
-        (out_dir_vm / "batch_summary.json").write_text(
-            json.dumps({"blender_version": "5.0.1", "outputs": outputs, "errors": []}),
-            encoding="utf-8",
-        )
-        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
-
-    # Verify check_environment() works over mock ssh
-    probe = BlenderExtractor(
-        mode="blender-ssh",
-        ssh_host="dfbb@mac-host",
-        vm_root=vm_root,
-        host_root=host_root,
-        runner=fake_runner,
-    ).check_environment()
-    assert probe["ok"] is True
-    assert "5.0.1" in probe["blender_version"]
-    assert probe["host_root_exists"] is True
-
-    # Run 1: ingest 2 FBX -> 4 clips + 1 auto multi-armature pair
-    summary1 = ingest_directory(
-        raw_dir,
-        lib_dir,
-        extractor="blender-ssh",
-        ssh_host="dfbb@mac-host",
-        vm_root=vm_root,
-        host_root=host_root,
-        precision="fp16",
-        pair_rules="auto",
-        blender_runner=fake_runner,
-    )
-    assert summary1.total_files == 2
-    assert summary1.ingested_clips == 4
-    assert summary1.skipped_existing == 0
-    assert summary1.pairs_created == 1
-    assert summary1.errors == []
-    assert len(summary1.clip_ids) == 4
+    summary = ingest_directory(raw_dir, lib_dir)
+    assert summary.skipped_unsupported == 1
+    assert summary.ingested_clips == 1
+    assert summary.errors == []
+    assert len(summary.clip_ids) == 1
 
     with MotionStore(lib_dir / "index.sqlite") as store:
-        assert store.count_clips() == 4
-        pairs = store.list_pairs()
-        assert len(pairs) == 1
-        pair = pairs[0]
-        assert pair.source == "multi_armature"
-        # Attacker at (1.0, 0.5) yaw +90 (+X forward); defender at (2.1, 0.5) yaw -90 -> rel_dz=+1.1, rel_dx=0, dyaw=-180
-        assert math.isclose(pair.rel_dx, 0.0, abs_tol=1e-4)
-        assert math.isclose(pair.rel_dz, 1.1, abs_tol=1e-4)
-        assert math.isclose(abs(pair.rel_dyaw_deg), 180.0, abs_tol=1e-3)
-        assert pair.min_dist_m >= 0.0
-        assert pair.bone_a in VREF22_JOINTS
-        assert pair.bone_b in VREF22_JOINTS
+        assert store.count_clips() == 1
 
-        # Every saved .vrefclip.npz loads cleanly at 24 FPS
-        for rec in store.list_clips(limit=20):
-            clip_path = lib_dir / rec.file_path
-            assert clip_path.is_file()
-            loaded = load_clip(clip_path)
-            assert loaded.fps == FPS
-            assert loaded.local_rot_xyzw.shape[1:] == (22, 4)
-
-    # Run 2: incremental run skips all 4 existing clips and creates 0 new pairs
-    summary2 = ingest_directory(
-        raw_dir,
-        lib_dir,
-        extractor="blender-ssh",
-        ssh_host="dfbb@mac-host",
-        vm_root=vm_root,
-        host_root=host_root,
-        precision="fp16",
-        pair_rules="auto",
-        blender_runner=fake_runner,
-    )
-    assert summary2.total_files == 2
-    assert summary2.ingested_clips == 0
-    assert summary2.skipped_existing == 4
-    assert summary2.pairs_created == 0
-    assert summary2.errors == []
-    assert any(c[:2] == ["ssh", "dfbb@mac-host"] for c in recorded_cmds)
+    # Directory containing only .fbx skips cleanly and initializes index.sqlite
+    fbx_only_dir = tmp_path / "fbx_only"
+    fbx_only_lib = tmp_path / "fbx_only_lib"
+    fbx_only_dir.mkdir()
+    (fbx_only_dir / "legacy.fbx").write_bytes(b"LEGACY_ONLY")
+    only_summary = ingest_directory(fbx_only_dir, fbx_only_lib)
+    assert only_summary.skipped_unsupported == 1
+    assert only_summary.ingested_clips == 0
+    assert only_summary.errors == []
+    assert (fbx_only_lib / "index.sqlite").is_file()
 
 
 def test_corrupted_file_isolated_to_ingest_errors(tmp_path: Path) -> None:
@@ -364,12 +179,18 @@ def test_corrupted_file_isolated_to_ingest_errors(tmp_path: Path) -> None:
     lib_dir = tmp_path / "lib"
     raw_dir.mkdir()
 
-    # One valid BVH (copied from real somaskel77) + two corrupted siblings
-    (raw_dir / "valid_tpose.bvh").write_text(SOMA77_BVH.read_text(encoding="utf-8"), encoding="utf-8")
+    # One valid 2-frame BVH (derived from real somaskel77) + two corrupted siblings
+    bvh_lines = SOMA77_BVH.read_text(encoding="utf-8").splitlines()
+    last_frame = bvh_lines[-1]
+    two_frame_bvh = "\n".join(
+        line.replace("Frames: 1", "Frames: 2") if line.strip() == "Frames: 1" else line
+        for line in bvh_lines
+    ) + f"\n{last_frame}\n"
+    (raw_dir / "valid_tpose.bvh").write_text(two_frame_bvh, encoding="utf-8")
     (raw_dir / "broken_truncated.bvh").write_text("HIERARCHY\nROOT Hips\n{\n  BROKEN", encoding="utf-8")
     (raw_dir / "corrupt_archive.npz").write_bytes(b"NOT_A_ZIP_OR_NPZ_FILE")
 
-    summary = ingest_directory(raw_dir, lib_dir, extractor="native")
+    summary = ingest_directory(raw_dir, lib_dir)
     assert summary.total_files == 3
     assert summary.ingested_clips == 1
     assert len(summary.errors) == 2
@@ -380,53 +201,6 @@ def test_corrupted_file_isolated_to_ingest_errors(tmp_path: Path) -> None:
         assert store.count_clips() == 1
         db_errors = store.list_ingest_errors()
         assert len(db_errors) == 2
-
-    # Also check Blender per-file error isolation
-    fbx_dir = tmp_path / "fbx_raw"
-    fbx_lib = tmp_path / "fbx_lib"
-    fbx_dir.mkdir()
-    (fbx_dir / "good.fbx").write_bytes(b"GOOD")
-    (fbx_dir / "bad.fbx").write_bytes(b"BAD")
-
-    def partial_fail_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        out_dir = Path(cmd[cmd.index("--out-dir") + 1])
-        manifest = json.loads(Path(cmd[cmd.index("--manifest") + 1]).read_text(encoding="utf-8"))
-        outputs = []
-        errors = []
-        for entry in manifest["files"]:
-            if entry["source_file"] == "good.fbx":
-                payload = _make_vref22_payload(name="Jab", n_frames=18, fps=24.0)
-                (out_dir / "good.json").write_text(json.dumps(payload), encoding="utf-8")
-                outputs.append(
-                    {
-                        "source_file": "good.fbx",
-                        "vm_path": entry["vm_path"],
-                        "action_name": "Jab",
-                        "armature_index": 0,
-                        "payload_file": "good.json",
-                    }
-                )
-            else:
-                errors.append(
-                    {
-                        "source_file": "bad.fbx",
-                        "vm_path": entry["vm_path"],
-                        "action_name": "",
-                        "armature_index": 0,
-                        "error": "FBX version 5000 unsupported",
-                    }
-                )
-        (out_dir / "batch_summary.json").write_text(
-            json.dumps({"outputs": outputs, "errors": errors}), encoding="utf-8"
-        )
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    fbx_summary = ingest_directory(
-        fbx_dir, fbx_lib, extractor="blender", blender_runner=partial_fail_runner
-    )
-    assert fbx_summary.ingested_clips == 1
-    assert len(fbx_summary.errors) == 1
-    assert fbx_summary.errors[0]["source_file"] == "bad.fbx"
 
 
 def test_native_bvh_parses_real_somaskel77(tmp_path: Path) -> None:
@@ -538,7 +312,7 @@ def test_kimodo_npz_and_smplx_npz_extractors(tmp_path: Path) -> None:
     assert s_clip.fps == FPS
     assert s_clip.num_frames == 25
 
-    # 4. Dual-person SMPL-X (Interact2Ar person1/person2 dicts) -> armature_index 0, 1 + auto pair!
+    # 4. Dual-person SMPL-X (flat prefixed person1_*/person2_* arrays, allow_pickle=False) -> armature_index 0, 1 + auto pair!
     dual_dir = tmp_path / "dual_src"
     dual_lib = tmp_path / "dual_lib"
     dual_dir.mkdir()
@@ -549,14 +323,17 @@ def test_kimodo_npz_and_smplx_npz_extractors(tmp_path: Path) -> None:
     dual_npz = dual_dir / "interact_sparring.npz"
     np.savez(
         dual_npz,
-        person1={"poses": poses, "trans": trans_p1, "fps": 30.0},
-        person2={"poses": poses_p2, "trans": trans_p2, "fps": 30.0},
+        person1_poses=poses,
+        person1_trans=trans_p1,
+        person2_poses=poses_p2,
+        person2_trans=trans_p2,
+        fps=np.array(30.0, dtype=np.float32),
     )
     dual_raws = SmplxNpzExtractor().extract_file(dual_npz)
     assert len(dual_raws) == 2
     assert [r.armature_index for r in dual_raws] == [0, 1]
 
-    dual_summary = ingest_directory(dual_dir, dual_lib, extractor="native", pair_rules="auto")
+    dual_summary = ingest_directory(dual_dir, dual_lib, pair_rules="auto")
     assert dual_summary.ingested_clips == 2
     assert dual_summary.pairs_created == 1
     with MotionStore(dual_lib / "index.sqlite") as store:
@@ -564,22 +341,11 @@ def test_kimodo_npz_and_smplx_npz_extractors(tmp_path: Path) -> None:
         assert pair.source == "multi_armature"
         assert math.isclose(pair.rel_dz, 1.35, abs_tol=1e-3)
 
-    # 5. NativeGltfExtractor on real Xbot.glb (handles Armature scale 0.01) + Fbx2GltfExtractor mock
+    # 5. NativeGltfExtractor on real Xbot.glb (handles Armature scale 0.01)
     if XBOT_GLB.is_file():
         xbot_raws = NativeGltfExtractor().extract_file(XBOT_GLB)
         assert len(xbot_raws) >= 7
         assert math.isclose(xbot_raws[0].root_scale, 0.01, rel_tol=1e-2)
-
-        def fake_fbx2gltf(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-            out_glb = Path(cmd[cmd.index("--output") + 1])
-            out_glb.write_bytes(XBOT_GLB.read_bytes())
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-        fake_fbx = tmp_path / "mock_xbot.fbx"
-        fake_fbx.write_bytes(b"FAKE")
-        f2g_motions = Fbx2GltfExtractor(runner=fake_fbx2gltf).extract_file(fake_fbx, tmp_path / "f2g_tmp")
-        assert len(f2g_motions) == len(xbot_raws)
-        assert f2g_motions[0].source_file == "mock_xbot.fbx"
 
     # 6. NativeGltfExtractor on embedded-data-URI .gltf
     times_b = np.array([0.0, 0.5], dtype=np.float32).tobytes()
@@ -858,33 +624,195 @@ async def test_batch_llm_caption_mocked() -> None:
     assert result["c3"]["category"] in ACTION_CATEGORIES
 
 
-def test_blender_script_syntax_valid() -> None:
-    assert BLENDER_SCRIPT.is_file()
-    py_compile.compile(str(BLENDER_SCRIPT), doraise=True)
+def test_kimodo_npz_reads_soma77_metadata_and_prefers_local_rot_xyzw(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "soma_raw"
+    lib_dir = tmp_path / "soma_lib"
+    raw_dir.mkdir()
 
-    source = BLENDER_SCRIPT.read_text(encoding="utf-8")
-    assert "channelbags" in source
-    assert "fcurves" in source
-    assert "layers" in source
-    assert "slots" in source
+    t_in = 31
+    fc4 = np.zeros((t_in, 4), dtype=np.float32)
+    fc4[:, 0] = 0.1
+    fc4[:, 1] = 0.9  # left foot max -> 0.9
+    fc4[:, 2] = 0.7  # right foot max -> 0.7
+    fc4[:, 3] = 0.2
 
-    # Import helper safely outside Blender (bpy guarded) and test both API eras
-    spec = importlib.util.spec_from_file_location("extract_fbx_blender", BLENDER_SCRIPT)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    soma_meta = {
+        "schema_version": "soma77_v1",
+        "videoref3d_category": "combat_kick",
+        "videoref3d_category_exact": True,
+        "tags": ["roundhouse", "kick"],
+        "source_path_decoded": "Motion/武术/高鞭腿.iMotion",
+        "is_in_place": False,
+        "is_pose": False,
+    }
+    npz_path = _write_synthetic_soma77_npz(
+        raw_dir / "clip_0001.npz",
+        n_frames=t_in,
+        fps=30.0,
+        dz_total=0.45,
+        left_arm_angle_rad=0.9,
+        include_identity_mats=True,
+        foot_contacts=fc4,
+        metadata_json=soma_meta,
+    )
 
-    # Blender 4.4+ / 5.x layered Action mock
-    fc_a = SimpleNamespace(data_path='pose.bones["Hips"].location', keyframe_points=[SimpleNamespace(co=(1, 0))])
-    fc_b = SimpleNamespace(data_path='pose.bones["Spine1"].rotation_quaternion', keyframe_points=[SimpleNamespace(co=(24, 0))])
-    bag1 = SimpleNamespace(slot_handle=1, fcurves=[fc_a])
-    bag2 = SimpleNamespace(slot_handle=2, fcurves=[fc_b])
-    strip = SimpleNamespace(channelbags=[bag1, bag2])
-    layered_action = SimpleNamespace(layers=[SimpleNamespace(strips=[strip])])
-    assert list(mod._iter_action_fcurves(layered_action)) == [fc_a, fc_b]
-    assert list(mod._iter_action_fcurves(layered_action, slot=SimpleNamespace(handle=1))) == [fc_a]
+    # 1. Direct extractor check: prefers local_rot_xyzw over identity local_rot_mats,
+    #    parses soma77_meta dict, and reduces foot_contacts (T, 4) -> (T, 2).
+    raw = KimodoNpzExtractor().extract_file(npz_path)[0]
+    left_arm_idx = SOMA77_JOINT_NAMES.index("LeftArm")
+    # Last frame LeftArm rotation must be ~0.9 rad around Z, NOT identity from local_rot_mats
+    assert abs(float(raw.local_rot_xyzw[-1, left_arm_idx, 2])) > 0.35
+    assert isinstance(raw.metadata.get("soma77_meta"), dict)
+    assert raw.metadata["soma77_meta"]["videoref3d_category"] == "combat_kick"
+    src_fc = raw.metadata.get("source_foot_contacts")
+    assert isinstance(src_fc, np.ndarray)
+    assert src_fc.shape == (t_in, 2)
+    assert np.allclose(src_fc[:, 0], 0.9, atol=1e-5)
+    assert np.allclose(src_fc[:, 1], 0.7, atol=1e-5)
 
-    # Blender 3.6–4.3 legacy Action mock
-    legacy_action = SimpleNamespace(fcurves=[fc_a, fc_b])
-    assert list(mod._iter_action_fcurves(legacy_action)) == [fc_a, fc_b]
-    assert mod._action_frame_range(legacy_action, SimpleNamespace(frame_start=1, frame_end=10)) == (1, 24)
+    # 2. Rule captioner uses is_in_place when motion_type is ambiguous
+    cap_ambig = rule_caption_clip(
+        "clip_0001.npz",
+        "",
+        {"duration_frames": 25},
+        extra_meta={"soma77_meta": soma_meta},
+    )
+    assert cap_ambig["category"] == "combat_kick"
+    assert "root_motion" in cap_ambig["tags"]
+    assert "高鞭腿" in cap_ambig["tags"]
+    assert "高鞭腿" in cap_ambig["summary_zh"]
+
+    # 3. Full ingest + FTS5 Chinese search for "高鞭腿"
+    summary = ingest_directory(raw_dir, lib_dir)
+    assert summary.ingested_clips == 1
+    assert summary.errors == []
+
+    with MotionStore(lib_dir / "index.sqlite") as store:
+        rec = store.get_clip(summary.clip_ids[0])
+        assert rec is not None
+        assert rec.category == "combat_kick"
+        assert "高鞭腿" in rec.tags
+        assert "高鞭腿" in rec.summary_zh
+        assert "roundhouse" in rec.tags
+        fts_hits = store.search_fts("高鞭腿", limit=5)
+        assert fts_hits
+        assert fts_hits[0][0] == rec.clip_id
+
+
+def test_kimodo_npz_handles_malformed_metadata_json(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "malformed_raw"
+    lib_dir = tmp_path / "malformed_lib"
+    raw_dir.mkdir()
+
+    bad_json_path = _write_synthetic_soma77_npz(
+        raw_dir / "karate_kick_bad.npz",
+        n_frames=20,
+        metadata_json="{bad json",
+    )
+    non_dict_path = _write_synthetic_soma77_npz(
+        raw_dir / "boxing_punch_list.npz",
+        n_frames=20,
+        metadata_json="[1, 2, 3]",
+    )
+
+    raw_bad = KimodoNpzExtractor().extract_file(bad_json_path)[0]
+    assert "soma77_meta" not in raw_bad.metadata
+
+    raw_list = KimodoNpzExtractor().extract_file(non_dict_path)[0]
+    assert "soma77_meta" not in raw_list.metadata
+
+    summary = ingest_directory(raw_dir, lib_dir)
+    assert summary.ingested_clips == 2
+    assert summary.errors == []
+
+    with MotionStore(lib_dir / "index.sqlite") as store:
+        cats = {rec.category for rec in store.list_clips(limit=10)}
+        assert cats == {"combat_kick", "combat_punch"}
+
+
+def test_ingest_skips_static_poses_by_default_and_supports_include_poses(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "poses_raw"
+    lib_skip = tmp_path / "lib_skip"
+    lib_keep = tmp_path / "lib_keep"
+    raw_dir.mkdir()
+
+    _write_synthetic_soma77_npz(
+        raw_dir / "pose_lean_wall.npz",
+        n_frames=1,
+        metadata_json={"is_pose": True, "videoref3d_category": "idle", "tags": ["lean", "wall"]},
+    )
+    _write_synthetic_soma77_npz(raw_dir / "single_frame_untagged.npz", n_frames=1)
+    _write_synthetic_soma77_npz(
+        raw_dir / "normal_walk.npz",
+        n_frames=24,
+        dz_total=1.0,
+        metadata_json={"is_pose": False, "videoref3d_category": "locomotion"},
+    )
+
+    summary_default = ingest_directory(raw_dir, lib_skip)
+    assert summary_default.total_files == 3
+    assert summary_default.skipped_poses == 2
+    assert summary_default.ingested_clips == 1
+    assert summary_default.errors == []
+
+    summary_include = ingest_directory(raw_dir, lib_keep, include_poses=True)
+    assert summary_include.total_files == 3
+    assert summary_include.skipped_poses == 0
+    assert summary_include.ingested_clips == 3
+    assert summary_include.errors == []
+
+    with MotionStore(lib_keep / "index.sqlite") as store:
+        assert store.count_clips() == 3
+        for rec in store.list_clips(limit=10):
+            clip = load_clip(lib_keep / rec.file_path)
+            assert clip.num_frames >= 1
+            assert np.all(np.isfinite(clip.local_rot_xyzw))
+            assert np.all(np.isfinite(clip.root_pos))
+
+
+def test_ingest_streaming_workers_and_incremental_skip(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "stream_raw"
+    lib_dir = tmp_path / "stream_lib"
+    raw_dir.mkdir()
+
+    # 8 clips including an atk/def combat pair
+    _write_synthetic_soma77_npz(
+        raw_dir / "karate_combo_atk.npz",
+        n_frames=24,
+        dz_total=0.4,
+        right_arm_angle_rad=1.2,
+    )
+    _write_synthetic_soma77_npz(
+        raw_dir / "karate_combo_def.npz",
+        n_frames=24,
+        dz_total=0.0,
+        left_arm_angle_rad=0.5,
+    )
+    for idx in range(6):
+        _write_synthetic_soma77_npz(
+            raw_dir / f"walk_stride_{idx:02d}.npz",
+            n_frames=24,
+            dz_total=0.6 + 0.1 * idx,
+            left_arm_angle_rad=0.2 + 0.05 * idx,
+        )
+
+    summary1 = ingest_directory(raw_dir, lib_dir, workers=2, pair_rules="auto")
+    assert summary1.total_files == 8
+    assert summary1.ingested_clips == 8
+    assert summary1.skipped_existing == 0
+    assert summary1.pairs_created >= 1
+    assert summary1.errors == []
+
+    with MotionStore(lib_dir / "index.sqlite") as store:
+        assert store.count_clips() == 8
+        assert len(store.list_ingest_keys()) == 8
+        pairs = store.list_pairs()
+        assert len(pairs) >= 1
+        assert pairs[0].source == "filename"
+
+    summary2 = ingest_directory(raw_dir, lib_dir, workers=2, pair_rules="auto")
+    assert summary2.total_files == 8
+    assert summary2.ingested_clips == 0
+    assert summary2.skipped_existing == 8
+    assert summary2.pairs_created == 0
+    assert summary2.errors == []

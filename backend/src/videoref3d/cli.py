@@ -7,18 +7,17 @@ import asyncio
 import dataclasses
 import importlib.util
 import json
-import shutil
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from videoref3d.ingest.captioner import batch_llm_caption, rule_caption_clip
-from videoref3d.ingest.extractors import BlenderExtractor
 from videoref3d.ingest.pipeline import ingest_directory
 from videoref3d.llm.config import LLMRegistry
 from videoref3d.llm.providers import LLMClient
 from videoref3d.mcp.server import VideoRefMCPServer
+from videoref3d.motions.retarget import load_rig_profiles
 from videoref3d.motions.starters import populate_starter_library
 from videoref3d.motions.store import MotionStore
 
@@ -70,7 +69,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # ingest
-    p_ingest = sub.add_parser("ingest", help="Ingest offline FBX/BVH/GLB/NPZ motion directories.")
+    p_ingest = sub.add_parser("ingest", help="Ingest offline NPZ/BVH/GLB/glTF motion directories.")
     p_ingest.add_argument(
         "source_dir",
         type=Path,
@@ -79,26 +78,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directory containing source animation files (optional when --check is set)",
     )
     p_ingest.add_argument("--lib", type=Path, default=Path("motion_lib"), help="Motion library root")
-    p_ingest.add_argument(
-        "--extractor",
-        choices=["native", "blender", "blender-ssh", "fbx2gltf"],
-        default="native",
-        help="Extraction backend (default: native)",
-    )
-    p_ingest.add_argument("--ssh-host", default="dfbb@mac-host", help="SSH host for blender-ssh")
-    p_ingest.add_argument(
-        "--vm-root",
-        type=Path,
-        default=Path("/Sites/tmp/VideoRef3D"),
-        help="Shared mount root inside VM for blender-ssh path translation",
-    )
-    p_ingest.add_argument(
-        "--host-root",
-        type=Path,
-        default=Path("/Users/dfbb/Sites/tmp/VideoRef3D"),
-        help="Shared mount root on host for blender-ssh path translation",
-    )
-    p_ingest.add_argument("--blender-bin", default="blender", help="Blender executable name or path")
     p_ingest.add_argument(
         "--precision",
         choices=["fp16", "fp32"],
@@ -112,11 +91,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Two-actor combat clip pairing mode",
     )
     p_ingest.add_argument("--pairs-yaml", type=Path, default=None, help="Optional manual pairs YAML")
+    p_ingest.add_argument(
+        "--workers",
+        type=int,
+        default=4,
+        help="Parallel worker processes for extraction and retargeting (default: 4)",
+    )
+    p_ingest.add_argument(
+        "--include-poses",
+        action="store_true",
+        help="Include 1-frame static pose clips instead of skipping them",
+    )
     p_ingest.add_argument("--force", action="store_true", help="Re-ingest files ignoring dedup table")
     p_ingest.add_argument(
         "--check",
         action="store_true",
-        help="Probe extractor availability and shared mount without ingesting files",
+        help="Verify native format support and rig profiles without ingesting files",
     )
 
     # caption
@@ -206,20 +196,24 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 def _cmd_ingest(args: argparse.Namespace) -> int:
     if args.check:
-        if args.extractor in ("blender", "blender-ssh"):
-            ext = BlenderExtractor(
-                mode=args.extractor,
-                ssh_host=args.ssh_host,
-                blender_bin=args.blender_bin,
-                vm_root=args.vm_root,
-                host_root=args.host_root,
-            )
-            report = ext.check_environment()
-        elif args.extractor == "fbx2gltf":
-            binary = shutil.which("FBX2glTF")
-            report = {"ok": binary is not None, "mode": "fbx2gltf", "binary": binary}
-        else:
-            report = {"ok": True, "mode": "native", "formats": [".bvh", ".glb", ".gltf", ".npz"]}
+        formats = [".npz", ".bvh", ".glb", ".gltf"]
+        try:
+            profiles = load_rig_profiles()
+            report: dict[str, Any] = {
+                "ok": len(profiles) > 0,
+                "mode": "native",
+                "formats": formats,
+                "rig_profiles": len(profiles),
+                "profile_names": sorted(profiles.keys()),
+            }
+        except Exception as exc:  # noqa: BLE001
+            report = {
+                "ok": False,
+                "mode": "native",
+                "formats": formats,
+                "rig_profiles": 0,
+                "error": str(exc),
+            }
         print(json.dumps(report, ensure_ascii=False))
         return 0 if report.get("ok") else 1
 
@@ -230,15 +224,12 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
     summary = ingest_directory(
         args.source_dir,
         args.lib,
-        extractor=args.extractor,
-        ssh_host=args.ssh_host,
-        vm_root=args.vm_root,
-        host_root=args.host_root,
         precision=args.precision,
         pair_rules=args.pair_rules,
         pairs_yaml=args.pairs_yaml,
         force=args.force,
-        blender_bin=args.blender_bin,
+        workers=args.workers,
+        include_poses=args.include_poses,
     )
     print(json.dumps(dataclasses.asdict(summary), ensure_ascii=False))
     return 0
@@ -269,7 +260,7 @@ def _cmd_caption(args: argparse.Namespace) -> int:
                 "has_airtime": rec.has_airtime,
                 "strike_candidates": [{"frame": f} for f in rec.strike_candidates],
             }
-            rcap = rule_caption_clip(src_path.name, rel_dir, feats)
+            rcap = rule_caption_clip(src_path.name, rel_dir, feats, extra_meta=rec.metadata)
             rule_by_id[rec.clip_id] = rcap
             items_for_llm.append(
                 {
@@ -277,6 +268,7 @@ def _cmd_caption(args: argparse.Namespace) -> int:
                     "filename": src_path.name,
                     "rel_dir": rel_dir,
                     "features": feats,
+                    "extra_meta": rec.metadata,
                     "rule_caption": rcap,
                 }
             )

@@ -112,7 +112,7 @@ export const MotionLibraryModal: React.FC<MotionLibraryModalProps> = ({
           <div>
             <h2 className="text-sm font-semibold text-zinc-100 flex items-center gap-2">
               <Search className="w-4 h-4 text-blue-400" />
-              Motion Library Search (FBX / .vrefclip.npz)
+              Motion Library Search (.npz / .bvh / .glb)
             </h2>
             <p className="text-[11px] text-zinc-400 mt-0.5">
               {targetBeat
