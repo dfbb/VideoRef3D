@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from videoref3d.engine.inertialize import inertialize_quat_track, inertialize_vec3_track
 from videoref3d.motions.clip_io import MotionClip, compute_foot_contact
 from videoref3d.motions.quat import (
     q_from_axis_angle,
@@ -472,31 +473,32 @@ def _write_with_blend(
     end: int,
     blend_in_frames: int,
     has_prior: bool,
+    fps: float = 24.0,
 ) -> None:
-    """Write beat segment into actor buffers with smoothstep SLERP crossfade on entry."""
+    """Write beat segment into actor buffers with Bollo quintic inertialization on entry."""
     beat_len = end - start
     if beat_len <= 0:
         return
 
     b_len = min(int(blend_in_frames), beat_len) if (has_prior and start > 0 and blend_in_frames > 0) else 0
     if b_len > 0:
-        prev_rp = dst_rp[start - 1].copy()
-        prev_dr = dst_dr[start - 1].copy()
-        prev_fg = dst_fg[start - 1].copy() if (dst_fg is not None and src_fg is not None) else None
-        for i in range(b_len):
-            u = (i + 1.0) / (b_len + 1.0)
-            alpha = float(_smoothstep(u))
-            dst_rp[start + i] = (1.0 - alpha) * prev_rp + alpha * src_rp[i]
-            dst_dr[start + i] = q_slerp(prev_dr, src_dr[i], alpha)
-            dst_fc[start + i] = src_fc[i] if alpha >= 0.5 else dst_fc[start - 1]
-            if dst_fg is not None and src_fg is not None and prev_fg is not None:
-                dst_fg[start + i] = q_slerp(prev_fg, src_fg[i], alpha)
-        if b_len < beat_len:
-            dst_rp[start + b_len : end] = src_rp[b_len:]
-            dst_dr[start + b_len : end] = src_dr[b_len:]
-            dst_fc[start + b_len : end] = src_fc[b_len:]
-            if dst_fg is not None and src_fg is not None:
-                dst_fg[start + b_len : end] = src_fg[b_len:]
+        prev_rp1 = dst_rp[start - 1].copy()
+        prev_rp0 = dst_rp[start - 2].copy() if start >= 2 else None
+        prev_dr1 = dst_dr[start - 1].copy()
+        prev_dr0 = dst_dr[start - 2].copy() if start >= 2 else None
+
+        dst_rp[start:end] = inertialize_vec3_track(prev_rp1, prev_rp0, src_rp, b_len, fps=fps)
+        dst_dr[start:end] = inertialize_quat_track(prev_dr1, prev_dr0, src_dr, b_len, fps=fps)
+
+        half = b_len // 2
+        if half > 0:
+            dst_fc[start : start + half] = dst_fc[start - 1]
+        dst_fc[start + half : end] = src_fc[half:]
+
+        if dst_fg is not None and src_fg is not None:
+            prev_fg1 = dst_fg[start - 1].copy()
+            prev_fg0 = dst_fg[start - 2].copy() if start >= 2 else None
+            dst_fg[start:end] = inertialize_quat_track(prev_fg1, prev_fg0, src_fg, b_len, fps=fps)
     else:
         dst_rp[start:end] = src_rp
         dst_dr[start:end] = src_dr
@@ -663,6 +665,7 @@ def compile_actor_tracks(
                 e,
                 beat.blend_in_frames,
                 has_prior,
+                fps=float(fps),
             )
             cur_xz[aid] = (float(root_pos[aid][e - 1, 0]), float(root_pos[aid][e - 1, 2]))
             cur_yaw[aid] = end_yaw
@@ -828,6 +831,7 @@ def compile_actor_tracks(
                 e,
                 beat.blend_in_frames,
                 atk_has_prior,
+                fps=float(fps),
             )
             _write_with_blend(
                 root_pos[def_id],
@@ -842,6 +846,7 @@ def compile_actor_tracks(
                 e,
                 beat.blend_in_frames,
                 def_has_prior,
+                fps=float(fps),
             )
 
             cur_xz[atk_id] = (float(root_pos[atk_id][e - 1, 0]), float(root_pos[atk_id][e - 1, 2]))

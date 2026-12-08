@@ -7,6 +7,7 @@ import math
 import numpy as np
 
 from videoref3d.engine.compiler import CompiledActors
+from videoref3d.engine.inertialize import enforce_quat_hemisphere
 from videoref3d.motions.quat import q_conj, q_from_axis_angle, q_mul, q_normalize, q_rotate, q_slerp
 from videoref3d.motions.skeleton import VREF22_OFFSETS_NP, forward_kinematics
 from videoref3d.schema.constants import VREF22_INDEX, VREF22_PARENTS
@@ -24,10 +25,20 @@ TOP_BAND_BELOW_M: float = 0.10
 TOP_BAND_ABOVE_M: float = 0.15
 AIRBORNE_MIN_RUN_FRAMES: int = 6
 IK_RELEASE_FRAMES: int = 3
+JERK_SPIKE_THRESH_MPS3: float = 1800.0
 
 _ANKLE_REST_Y_M: float = 0.061886
 _LEFT_FOOT = VREF22_INDEX["LeftFoot"]
 _RIGHT_FOOT = VREF22_INDEX["RightFoot"]
+
+_JERK_JOINTS: tuple[tuple[str, int], ...] = (
+    ("Hips", VREF22_INDEX["Hips"]),
+    ("LeftHand", VREF22_INDEX["LeftHand"]),
+    ("RightHand", VREF22_INDEX["RightHand"]),
+    ("LeftFoot", VREF22_INDEX["LeftFoot"]),
+    ("RightFoot", VREF22_INDEX["RightFoot"]),
+)
+_JERK_JOINT_INDICES = np.array([idx for _, idx in _JERK_JOINTS], dtype=np.int64)
 
 _LIMB_CHAINS: dict[str, tuple[int, int, int, tuple[float, float, float]]] = {
     "LeftFoot": (
@@ -329,6 +340,25 @@ def _build_locked_frame_mask(
     return masks
 
 
+def _build_override_frame_mask(
+    project: ProjectState,
+    actor_ids: list[str],
+    num_frames: int,
+) -> dict[str, np.ndarray]:
+    masks = {aid: np.zeros((num_frames,), dtype=bool) for aid in actor_ids}
+    for ov in project.manual_pose_overrides:
+        aid = ov.actor_id
+        if aid not in masks:
+            continue
+        center = int(ov.frame)
+        if not (0 <= center < num_frames):
+            continue
+        f_start = max(0, center - int(ov.ease_in_frames))
+        f_end = min(num_frames, center + int(ov.ease_out_frames) + 1)
+        masks[aid][f_start:f_end] = True
+    return masks
+
+
 def _batch_capsule_pair_dist(
     a0: np.ndarray,
     a1: np.ndarray,
@@ -402,6 +432,8 @@ def run_kinematic_qa(
       2. Strike contact distance alignment ``[0.02, 0.15] m`` on ``hit_frame`` (capped ``0.18 m``).
       3. 3D multi-capsule vs capsule & vs cuboid OBB collision (walkable top vertical lift only!).
       4. CoM / airborne unexpected float check (``>= 6`` consecutive frames).
+      5. Quaternion hemisphere continuity on non-locked / non-override frames (when ``mutate=True``).
+      6. Normalized 3rd-order finite-difference ``JERK_SPIKE`` warning on hips & hands/feet.
     """
     t_len = int(project.duration_frames)
     if t_len == 0 or not compiled.actor_ids:
@@ -1024,6 +1056,122 @@ def run_kinematic_qa(
                     suggestion="Swap clip or adjust root Y with a manual Hips override.",
                 )
             )
+
+    # ------------------------------------------------------------------
+    # 6. Quaternion hemisphere continuity (non-locked / non-override frames)
+    # ------------------------------------------------------------------
+    override_masks = _build_override_frame_mask(project, compiled.actor_ids, t_len)
+    if mutate:
+        for aid in compiled.actor_ids:
+            protected = locked_masks[aid] | override_masks[aid]
+            fixed_dr, _ = enforce_quat_hemisphere(
+                compiled.delta_rot[aid],
+                protected_mask=protected,
+            )
+            compiled.delta_rot[aid] = fixed_dr.astype(np.float32, copy=False)
+            if compiled.finger_rot is not None and aid in compiled.finger_rot:
+                fixed_fg, _ = enforce_quat_hemisphere(
+                    compiled.finger_rot[aid],
+                    protected_mask=protected,
+                )
+                compiled.finger_rot[aid] = fixed_fg.astype(np.float32, copy=False)
+
+    # ------------------------------------------------------------------
+    # 7. Normalized jerk spike check on hips & hands/feet (read-only warning)
+    # ------------------------------------------------------------------
+    if t_len >= 4:
+        fps_f = float(max(1, int(project.fps)))
+        fps_cubed = fps_f ** 3
+        for aid in compiled.actor_ids:
+            wp = compiled.world_pos[aid]
+            h_scale = max(float(compiled.height_scales.get(aid, 1.0)), 1e-3)
+            pts = wp[:, _JERK_JOINT_INDICES, :].astype(np.float64)
+            d3 = np.diff(pts, n=3, axis=0)
+            jerk_mag = np.linalg.norm(d3, axis=-1) * (fps_cubed / h_scale)
+
+            strict_exempt = override_masks[aid].copy()
+            seam_exempt = np.zeros((t_len,), dtype=bool)
+            actor_windows: list[tuple[int, int]] = []
+
+            for beat in project.beats:
+                if aid not in (beat.actor_id, beat.attacker, beat.defender):
+                    continue
+                bs = max(0, int(beat.frames.start))
+                be = min(t_len, int(beat.frames.end))
+                if be > bs:
+                    actor_windows.append((bs, be))
+                if bs > 0:
+                    seam_exempt[max(0, bs - 2) : min(t_len, bs + 3)] = True
+                if 0 < be < t_len:
+                    seam_exempt[max(0, be - 2) : min(t_len, be + 3)] = True
+                if beat.contact is not None and int(beat.contact.hitstop_frames) > 0:
+                    hf = int(beat.contact.hit_frame)
+                    hs = int(beat.contact.hitstop_frames)
+                    strict_exempt[max(0, hf) : min(t_len, hf + hs)] = True
+
+            for ev in compiled.contact_events:
+                if aid in (str(ev.get("attacker", "")), str(ev.get("defender", ""))):
+                    hs = int(ev.get("hitstop_frames", 0))
+                    if hs > 0:
+                        hf = int(ev["hit_frame"])
+                        strict_exempt[max(0, hf) : min(t_len, hf + hs)] = True
+
+            stencil_exempt = (
+                strict_exempt[:-3]
+                | strict_exempt[1:-2]
+                | strict_exempt[2:-1]
+                | strict_exempt[3:]
+                | seam_exempt[2:-1]
+            )
+
+            actor_windows.sort()
+            windows: list[tuple[int, int]] = []
+            cursor = 0
+            for ws, we in actor_windows:
+                if ws > cursor:
+                    windows.append((cursor, ws))
+                seg_s = max(ws, cursor)
+                if we > seg_s:
+                    windows.append((seg_s, we))
+                    cursor = we
+            if cursor < t_len:
+                windows.append((cursor, t_len))
+            if not windows:
+                windows.append((0, t_len))
+
+            # Report at most the single worst frame per actor per beat window
+            for ws, we in windows:
+                k_start = max(0, ws - 2)
+                k_end = min(t_len - 3, we - 2)
+                if k_end <= k_start:
+                    continue
+                sub_jerk = jerk_mag[k_start:k_end]
+                sub_exempt = stencil_exempt[k_start:k_end]
+                if np.all(sub_exempt):
+                    continue
+                masked = np.where(sub_exempt[:, np.newaxis], -1.0, sub_jerk)
+                flat_idx = int(np.argmax(masked))
+                rel_k, j_col = divmod(flat_idx, masked.shape[1])
+                peak_val = float(masked[rel_k, j_col])
+                if peak_val > JERK_SPIKE_THRESH_MPS3:
+                    peak_frame = k_start + rel_k + 2
+                    joint_name = _JERK_JOINTS[j_col][0]
+                    issues.append(
+                        QAIssue(
+                            code="JERK_SPIKE",
+                            severity="warning",
+                            frame=peak_frame,
+                            actor_id=aid,
+                            value=round(peak_val, 2),
+                            threshold=JERK_SPIKE_THRESH_MPS3,
+                            auto_fixed=False,
+                            message=(
+                                f"Actor {aid}.{joint_name} normalized jerk {peak_val:.1f} m/s^3 "
+                                f"exceeds {JERK_SPIKE_THRESH_MPS3:.1f} m/s^3 at frame {peak_frame}."
+                            ),
+                            suggestion="Swap clip or increase beat blend_in_frames.",
+                        )
+                    )
 
     return issues
 

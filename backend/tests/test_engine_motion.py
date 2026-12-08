@@ -957,3 +957,367 @@ def test_actor_collision_impulse_skip_airborne_and_ik_lengths() -> None:
         assert not any(i.code in ("GROUND_PENETRATION", "FOOT_SKATE") for i in recheck_p), (
             f"{pair.pair_id}: {recheck_p}"
         )
+
+
+def test_bollo_quintic_inertialize_zero_overshoot_and_c1_continuity() -> None:
+    """Bollo quintic inertialization never overshoots, preserves C1 continuity, and handles edge cases."""
+    from videoref3d.engine.inertialize import (
+        inertialize_quat_track,
+        inertialize_scalar_offset,
+        inertialize_vec3_track,
+        quat_to_axis_angle,
+    )
+    from videoref3d.motions.quat import q_angle_deg
+
+    rng = np.random.default_rng(20261207)
+    duration = 0.25
+    t_grid = np.linspace(0.0, duration + 0.1, 200, dtype=np.float64)
+
+    # 50 random (x0, v0) pairs: 25 opposing (x0 * v0 < 0) + 25 same-sign (x0 * v0 > 0)
+    pairs: list[tuple[float, float]] = []
+    for i in range(50):
+        x0 = float(rng.uniform(0.05, 2.5)) * (1.0 if (i % 2 == 0) else -1.0)
+        mag_v = float(rng.uniform(0.2, 40.0))
+        if i < 25:
+            # Opposing initial velocity (heading toward 0)
+            v0 = -math.copysign(mag_v, x0)
+        else:
+            # Same-sign initial velocity (heading away from 0 -> clamped to 0)
+            v0 = math.copysign(mag_v, x0)
+        pairs.append((x0, v0))
+
+    for x0, v0 in pairs:
+        vals = inertialize_scalar_offset(np.array(x0), np.array(v0), duration, t_grid)
+        assert vals.shape == t_grid.shape
+        assert np.all(np.isfinite(vals))
+        # Starts at exact x0
+        assert float(vals[0]) == pytest.approx(x0, abs=1e-9)
+        # Decays to exact 0 for t >= duration
+        assert np.allclose(vals[t_grid >= duration], 0.0, atol=1e-9)
+        # Never crosses 0 (zero overshoot)
+        signed = vals * math.copysign(1.0, x0)
+        assert float(np.min(signed)) >= -1e-9
+
+        # C1 continuity at t=0 for opposing velocity (when not clamped)
+        if x0 * v0 < 0.0:
+            eps = 1e-6
+            t_eps = np.array([0.0, eps], dtype=np.float64)
+            y_eps = inertialize_scalar_offset(np.array(x0), np.array(v0), duration, t_eps)
+            slope = float((y_eps[1] - y_eps[0]) / eps)
+            assert slope == pytest.approx(v0, rel=1e-2, abs=1e-2)
+
+    # Guard edge cases: x0 == 0, duration_sec == 0, arbitrary trailing shape (3,) with K == 3
+    zero_vals = inertialize_scalar_offset(np.zeros(3), np.array([1.0, -2.0, 0.0]), duration, t_grid)
+    assert zero_vals.shape == (t_grid.shape[0], 3)
+    assert np.all(zero_vals == 0.0)
+    assert np.all(np.isfinite(zero_vals))
+
+    zero_dur = inertialize_scalar_offset(np.array([1.0, -0.5, 0.2]), np.zeros(3), 0.0, np.array([0.0, 0.04, 0.08]))
+    assert zero_dur.shape == (3, 3)
+    assert np.all(zero_dur == 0.0)
+    assert np.all(np.isfinite(zero_dur))
+
+    # quat_to_axis_angle: shortest-arc w >= 0, unit axis, safe at angle ~ 0 and pi
+    q_edge = np.stack(
+        [
+            np.array([0.0, 0.0, 0.0, 1.0]),
+            np.array([0.0, 0.0, 0.0, -1.0]),
+            q_from_axis_angle(np.array([0.0, 1.0, 0.0]), 1e-10),
+            -q_from_axis_angle(np.array([0.0, 1.0, 0.0]), math.radians(60.0)),
+            q_from_axis_angle(np.array([1.0, 0.0, 0.0]), math.pi),
+        ],
+        axis=0,
+    )
+    axes, angles = quat_to_axis_angle(q_edge)
+    assert axes.shape == (5, 3)
+    assert angles.shape == (5,)
+    assert np.all(np.isfinite(axes))
+    assert np.all(np.isfinite(angles))
+    assert np.allclose(np.linalg.norm(axes, axis=-1), 1.0, atol=1e-6)
+    assert np.all((angles >= 0.0) & (angles <= math.pi + 1e-6))
+    assert float(angles[0]) == pytest.approx(0.0, abs=1e-9)
+    assert float(angles[3]) == pytest.approx(math.radians(60.0), abs=1e-6)
+    assert float(angles[4]) == pytest.approx(math.pi, abs=1e-6)
+
+    # inertialize_quat_track continuity, prev_q0=None, blend_frames=0
+    n_src = 20
+    src_q = q_identity((n_src, 22), dtype=np.float64)
+    prev_q1 = q_identity((22,), dtype=np.float64)
+    prev_q0 = q_identity((22,), dtype=np.float64)
+    prev_q1[0] = q_from_axis_angle(np.array([0.0, 1.0, 0.0]), math.radians(50.0))
+    prev_q0[0] = q_from_axis_angle(np.array([0.0, 1.0, 0.0]), math.radians(58.0))
+
+    blended = inertialize_quat_track(prev_q1, prev_q0, src_q, blend_frames=6, fps=24.0)
+    assert blended.shape == src_q.shape
+    assert np.all(np.isfinite(blended))
+    # Entry frame smoothly continues from prev_q1 (much closer to prev_q1 than a hard snap to src_q[0])
+    ang_entry = float(q_angle_deg(blended[0, 0], prev_q1[0]))
+    assert ang_entry < 12.0
+    # After blend_frames, matches src_q
+    assert float(q_angle_deg(blended[6, 0], src_q[6, 0])) < 1e-5
+
+    # prev_q0=None (start == 1)
+    blended_no_vel = inertialize_quat_track(prev_q1, None, src_q, blend_frames=6, fps=24.0)
+    assert np.all(np.isfinite(blended_no_vel))
+    assert float(q_angle_deg(blended_no_vel[0, 0], prev_q1[0])) < 10.0
+
+    # blend_frames=0 -> exact src_q
+    blended_zero = inertialize_quat_track(prev_q1, prev_q0, src_q, blend_frames=0, fps=24.0)
+    assert np.allclose(blended_zero, src_q, atol=1e-6)
+
+    # Single-joint (N, 4) shape, opposite-hemisphere src, and 1-frame src_track
+    blended_single = inertialize_quat_track(prev_q1[0], prev_q0[0], -src_q[:, 0], blend_frames=6, fps=24.0)
+    assert blended_single.shape == (n_src, 4)
+    assert np.all(np.isfinite(blended_single))
+    assert float(np.dot(prev_q1[0], blended_single[0])) >= 0.0
+    blended_1f = inertialize_quat_track(prev_q1, prev_q0, src_q[:1], blend_frames=6, fps=24.0)
+    assert blended_1f.shape == (1, 22, 4)
+    assert np.all(np.isfinite(blended_1f))
+
+    # inertialize_vec3_track with prev_p0=None, blend_frames=0, and 1-frame src_track
+    src_p = np.zeros((10, 3), dtype=np.float64)
+    prev_p1 = np.array([1.0, 0.9, -0.5], dtype=np.float64)
+    p_no_vel = inertialize_vec3_track(prev_p1, None, src_p, blend_frames=4, fps=24.0)
+    assert np.all(np.isfinite(p_no_vel))
+    assert float(np.linalg.norm(p_no_vel[0] - prev_p1)) < 0.25
+    assert np.allclose(p_no_vel[4:], 0.0, atol=1e-9)
+    p_zero = inertialize_vec3_track(prev_p1, prev_p1, src_p, blend_frames=0, fps=24.0)
+    assert np.allclose(p_zero, src_p, atol=1e-9)
+    p_1f = inertialize_vec3_track(prev_p1, prev_p1, src_p[:1], blend_frames=4, fps=24.0)
+    assert p_1f.shape == (1, 3)
+    assert np.all(np.isfinite(p_1f))
+
+    # Compiler edge cases (Review Focus #4): start==0, 1-frame prior beat (start==1), blend_in_frames==0
+    clip_a = _make_standing_clip("clip_a", num_frames=16, disp_z=0.3)
+    clip_a.finger_rot_xyzw = q_identity((16, 30), dtype=np.float32)
+    clip_b = _make_standing_clip("clip_b", num_frames=16, disp_z=0.4)
+    clip_b.finger_rot_xyzw = q_identity((16, 30), dtype=np.float32)
+    proj_edge = ProjectState(
+        duration_frames=20,
+        cast=[ActorSpec(id="A")],
+        beats=[
+            BeatSpec(
+                id="b0",
+                frames=FrameRange(start=0, end=1),
+                mode="single",
+                actor_id="A",
+                category="idle",
+                blend_in_frames=6,
+                resolution=BeatResolution(clip_id="clip_a", status="matched"),
+            ),
+            BeatSpec(
+                id="b1",
+                frames=FrameRange(start=1, end=12),
+                mode="single",
+                actor_id="A",
+                category="locomotion",
+                blend_in_frames=6,
+                resolution=BeatResolution(clip_id="clip_b", status="matched"),
+            ),
+            BeatSpec(
+                id="b2",
+                frames=FrameRange(start=12, end=20),
+                mode="single",
+                actor_id="A",
+                category="idle",
+                blend_in_frames=0,
+                resolution=BeatResolution(clip_id="clip_a", status="matched"),
+            ),
+        ],
+    )
+    comp_edge = compile_actor_tracks(proj_edge, clips={"clip_a": clip_a, "clip_b": clip_b}, pairs={})
+    assert np.all(np.isfinite(comp_edge.root_pos["A"]))
+    assert np.all(np.isfinite(comp_edge.delta_rot["A"]))
+    assert comp_edge.finger_rot is not None
+    assert np.all(np.isfinite(comp_edge.finger_rot["A"]))
+
+
+def test_enforce_quat_hemisphere_eliminates_sign_flips() -> None:
+    """Negated quaternion spans are flipped back to hemisphere continuity with identical rotation matrices."""
+    from videoref3d.engine.inertialize import enforce_quat_hemisphere
+    from videoref3d.motions.quat import q_to_matrix
+
+    t_len, n_joints = 40, 22
+    angles = np.linspace(0.0, math.radians(120.0), t_len, dtype=np.float64)
+    quats = q_identity((t_len, n_joints), dtype=np.float32)
+    for j in range(n_joints):
+        axis = np.array([math.sin(j + 1.0), math.cos(j + 1.0), 0.5], dtype=np.float64)
+        axis /= float(np.linalg.norm(axis))
+        quats[:, j] = q_from_axis_angle(
+            np.broadcast_to(axis, (t_len, 3)),
+            angles * (0.2 + 0.03 * j),
+        ).astype(np.float32)
+
+    corrupted = quats.copy()
+    corrupted[10:20] = -corrupted[10:20]
+
+    fixed, flips = enforce_quat_hemisphere(corrupted)
+    assert flips > 0
+    assert fixed.shape == corrupted.shape
+    dots = np.sum(fixed[:-1].astype(np.float64) * fixed[1:].astype(np.float64), axis=-1)
+    assert float(np.min(dots)) >= 0.0
+
+    mats_orig = q_to_matrix(corrupted.astype(np.float64))
+    mats_fixed = q_to_matrix(fixed.astype(np.float64))
+    assert np.allclose(mats_fixed, mats_orig, atol=1e-6)
+
+    # Idempotent on already-continuous track
+    fixed2, flips2 = enforce_quat_hemisphere(fixed)
+    assert flips2 == 0
+    assert np.allclose(fixed2, fixed, atol=1e-7)
+
+
+def test_qa_jerk_spike_detects_glitch_and_exempts_hitstop() -> None:
+    """QA enforces hemisphere continuity, flags 0.45 m hand teleport glitch, and exempts hitstop & manual overrides."""
+    clips_list, pairs_list = build_builtin_combat_primitives()
+    clips_map = {c.clip_id: c for c in clips_list}
+    # Use pair_cross_vs_stagger (whose hitstop=3 naturally has sharp deceleration on hitstop frames)
+    raw_pair = next(p for p in pairs_list if p["pair_id"] == "pair_cross_vs_stagger")
+    pair = ClipPairRecord(
+        pair_id=raw_pair["pair_id"],
+        attacker_clip_id=raw_pair["attacker_clip_id"],
+        defender_clip_id=raw_pair["defender_clip_id"],
+        rel_dx=raw_pair["rel_dx"],
+        rel_dz=raw_pair["rel_dz"],
+        rel_dyaw_deg=raw_pair["rel_dyaw_deg"],
+        hit_frame=raw_pair["hit_frame"],
+        bone_a=raw_pair["bone_a"],
+        bone_b=raw_pair["bone_b"],
+    )
+    guard_len = 24
+    pair_len = clips_map[pair.attacker_clip_id].num_frames
+    total_len = guard_len + pair_len
+    hit_abs = guard_len + pair.hit_frame
+
+    project = ProjectState(
+        duration_frames=total_len,
+        cast=[
+            ActorSpec(id="A", spawn=SpawnSpec(position=(0.0, 0.0, 0.0), yaw_deg=0.0)),
+            ActorSpec(
+                id="B",
+                spawn=SpawnSpec(position=(pair.rel_dx, 0.0, pair.rel_dz), yaw_deg=pair.rel_dyaw_deg),
+            ),
+        ],
+        beats=[
+            BeatSpec(
+                id="b_a_guard",
+                frames=FrameRange(start=0, end=guard_len),
+                mode="single",
+                actor_id="A",
+                category="idle",
+                resolution=BeatResolution(clip_id="combat_guard", status="matched"),
+            ),
+            BeatSpec(
+                id="b_b_guard",
+                frames=FrameRange(start=0, end=guard_len),
+                mode="single",
+                actor_id="B",
+                category="idle",
+                resolution=BeatResolution(clip_id="combat_guard", status="matched"),
+            ),
+            BeatSpec(
+                id="b_fight",
+                frames=FrameRange(start=guard_len, end=total_len),
+                mode="paired",
+                attacker="A",
+                defender="B",
+                category="paired_strike",
+                blend_in_frames=6,
+                contact=ContactSpec(
+                    hit_frame=hit_abs,
+                    bone_a=pair.bone_a,
+                    bone_b=pair.bone_b,
+                    hitstop_frames=3,
+                    impulse_shake=0.35,
+                ),
+                resolution=BeatResolution(
+                    clip_id=pair.attacker_clip_id,
+                    partner_clip_id=pair.defender_clip_id,
+                    pair_id=pair.pair_id,
+                    status="matched",
+                ),
+            ),
+        ],
+    )
+    compiled = compile_actor_tracks(project, clips=clips_map, pairs={pair.pair_id: pair})
+    # Inject quaternion sign flips on both delta_rot and finger_rot to confirm hemisphere fix
+    compiled.delta_rot["A"][8:14] = -compiled.delta_rot["A"][8:14]
+    compiled.finger_rot = {
+        "A": q_identity((total_len, 30), dtype=np.float32),
+        "B": q_identity((total_len, 30), dtype=np.float32),
+    }
+    compiled.finger_rot["A"][10:15] = -compiled.finger_rot["A"][10:15]
+
+    empty_props = np.zeros((0, total_len, 7), dtype=np.float32)
+    issues_clean = run_kinematic_qa(project, compiled, empty_props, mutate=True)
+
+    # Hemisphere continuity enforced across all adjacent frames for both delta_rot and finger_rot
+    for aid in ("A", "B"):
+        dr = compiled.delta_rot[aid].astype(np.float64)
+        dots = np.sum(dr[:-1] * dr[1:], axis=-1)
+        assert float(np.min(dots)) >= 0.0, f"Actor {aid} still has quat sign flip"
+        fg = compiled.finger_rot[aid].astype(np.float64)
+        fg_dots = np.sum(fg[:-1] * fg[1:], axis=-1)
+        assert float(np.min(fg_dots)) >= 0.0, f"Actor {aid} finger_rot still has quat sign flip"
+
+    # Normal fight clip with hitstop=3 and beat seam emits NO false JERK_SPIKE warning
+    jerk_clean = [i for i in issues_clean if i.code == "JERK_SPIKE"]
+    assert jerk_clean == [], f"Unexpected JERK_SPIKE on clean fight clip: {jerk_clean}"
+
+    # Inject a 1-frame 0.45 m RightHand teleport glitch on a normal non-exempt frame
+    glitched = compiled.copy()
+    glitch_frame = 10
+    glitched.world_pos["A"][glitch_frame, VREF22_INDEX["RightHand"], 0] += 0.45
+    issues_glitch = run_kinematic_qa(project, glitched, empty_props, mutate=False)
+    jerk_glitch = [i for i in issues_glitch if i.code == "JERK_SPIKE" and i.actor_id == "A"]
+    assert len(jerk_glitch) == 1
+    assert jerk_glitch[0].severity == "warning"
+    assert jerk_glitch[0].auto_fixed is False
+    assert jerk_glitch[0].value > 1800.0
+    assert abs(jerk_glitch[0].frame - glitch_frame) <= 1
+
+    # Two glitches in the same beat window cap to the single worst frame
+    glitched2 = compiled.copy()
+    glitched2.world_pos["A"][6, VREF22_INDEX["RightHand"], 0] += 0.35
+    glitched2.world_pos["A"][14, VREF22_INDEX["RightHand"], 0] += 0.55
+    issues_glitch2 = run_kinematic_qa(project, glitched2, empty_props, mutate=False)
+    jerk_glitch2 = [i for i in issues_glitch2 if i.code == "JERK_SPIKE" and i.actor_id == "A"]
+    assert len(jerk_glitch2) == 1
+    assert abs(jerk_glitch2[0].frame - 14) <= 1
+
+    # Manual pose overrides & locks: exempt from JERK_SPIKE and strictly untouched post-QA
+    q_snap = tuple(float(v) for v in q_from_axis_angle(np.array([0.0, 0.0, 1.0]), math.radians(110.0)))
+    proj_ov = project.model_copy(
+        update={
+            "manual_pose_overrides": [
+                ManualPoseOverride(
+                    id="ov_snap",
+                    actor_id="A",
+                    frame=10,
+                    joint="RightArm",
+                    mode="replace",
+                    quat_xyzw=q_snap,
+                    ease_in_frames=0,
+                    ease_out_frames=0,
+                )
+            ],
+            "locks": [LockEntry(path="beat.b_b_guard", locked_by="user")],
+        }
+    )
+    comp_ov = compiled.copy()
+    # Mark a locked frame on B with a distinct sign to verify lock protection too
+    comp_ov.delta_rot["B"][5] = -comp_ov.delta_rot["B"][5]
+    locked_b5_before = comp_ov.delta_rot["B"][5].copy()
+
+    apply_manual_pose_overrides(comp_ov, proj_ov.manual_pose_overrides, total_len)
+    ov_arm_before = comp_ov.delta_rot["A"][10, VREF22_INDEX["RightArm"]].copy()
+
+    issues_ov = run_kinematic_qa(proj_ov, comp_ov, empty_props, mutate=False)
+    assert not any(i.code == "JERK_SPIKE" and i.actor_id == "A" for i in issues_ov)
+    assert np.array_equal(comp_ov.delta_rot["A"][10, VREF22_INDEX["RightArm"]], ov_arm_before)
+    assert np.array_equal(comp_ov.delta_rot["B"][5], locked_b5_before)
+
+    # Even if mutate=True runs, locked & manual override frames stay strictly untouched
+    run_kinematic_qa(proj_ov, comp_ov, empty_props, mutate=True)
+    assert np.array_equal(comp_ov.delta_rot["A"][10, VREF22_INDEX["RightArm"]], ov_arm_before)
+    assert np.array_equal(comp_ov.delta_rot["B"][5], locked_b5_before)
