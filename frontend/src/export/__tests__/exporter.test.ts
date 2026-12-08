@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, test, vi } from 'vitest';
 import {
   DEFAULT_DURATION_FRAMES,
   FPS,
@@ -606,6 +606,46 @@ describe('projection & multi-pass WebCodecs exporter', () => {
       'actor:actor_b': '#42a8d4',
       'prop:crate_1': '#7ed442',
     });
+  });
+
+  test('uses a single resolved jobId across all uploaded artifacts when options.jobId is omitted', async () => {
+    let now = 1_700_000_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => {
+      now += 10;
+      return now;
+    });
+
+    const project = makeTestProject(24);
+    const fb = makeTestFrameBuffer(24);
+    const { source } = makeMockFrameSource();
+    const { factory } = makeMockEncoderFactory();
+    const uploadedJobIds: string[] = [];
+
+    const result = await runMultiPassExport(
+      {
+        width: 640,
+        height: 360,
+        passes: ['color_clay', 'camera_json', 'cuts_otio'],
+        uploadToServer: true,
+        jobId: undefined,
+      },
+      source,
+      project,
+      fb,
+      {
+        encoderFactory: factory,
+        createCanvas: makeFakeCanvas,
+        uploader: async (jobId, filename, blob) => {
+          uploadedJobIds.push(jobId);
+          return { job_id: jobId, filename, bytes_written: blob.size };
+        },
+      },
+    );
+
+    expect(result.ok).toBe(true);
+    expect(uploadedJobIds).toHaveLength(3);
+    expect(new Set(uploadedJobIds).size).toBe(1);
+    expect(uploadedJobIds[0]).toMatch(/^local_proj_gate_a_\d+$/);
   });
 
   it('returns clear error message when WebCodecs VideoEncoder is unavailable instead of throwing unhandled rejection', async () => {

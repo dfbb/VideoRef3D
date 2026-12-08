@@ -274,7 +274,7 @@ async def test_three_wire_protocols_mock_transport() -> None:
         assert headers["authorization"] == f"Bearer {SENTINEL_TOKENS[0]}"
         assert body["response_format"]["type"] == "json_schema"
         assert body["max_tokens"] == 2048
-        assert "reasoning_effort" not in body
+        assert body["reasoning_effort"] == "none"
 
     # 2. openai_response (root URL AND /v1, thinking none vs max)
     for base, thinking in (("https://api.openai.com", "none"), ("https://api.openai.com/v1/", "max")):
@@ -297,11 +297,11 @@ async def test_three_wire_protocols_mock_transport() -> None:
         assert body["text"]["format"]["type"] == "json_schema"
         assert body["max_output_tokens"] == 4096
         if thinking == "none":
-            assert "reasoning" not in body
+            assert body["reasoning"]["effort"] == "none"
         else:
-            assert body["reasoning"]["effort"] == "high"
+            assert body["reasoning"]["effort"] == "max"
 
-    # 3. anthropic_message (thinking="none" omits thinking; thinking="max" enables it)
+    # 3. anthropic_message (thinking="none" sends disabled; thinking="max" enables it)
     for base, thinking in (
         ("https://api.anthropic.com", "none"),
         ("https://api.anthropic.com/v1", "max"),
@@ -325,7 +325,7 @@ async def test_three_wire_protocols_mock_transport() -> None:
         assert body["system"] == "sys"
         assert body["messages"] == [{"role": "user", "content": "usr"}]
         if thinking == "none":
-            assert "thinking" not in body
+            assert body["thinking"] == {"type": "disabled"}
         else:
             assert body["thinking"]["type"] == "enabled"
             assert body["thinking"]["budget_tokens"] >= 1024
@@ -674,3 +674,129 @@ async def test_patch_max_one_repair_and_fallback() -> None:
     assert res.ops == []
     assert res.skipped_locked == []
     assert res.usage["total_tokens"] == 10
+
+
+async def test_puregamebenchmark_compat_env_tokens_aliases_and_effort_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies ${ENV_VAR}/bare env token expansion, model aliases, custom paths, and effort fallback."""
+    monkeypatch.setenv("VREF_TEST_DS_TOKEN", SENTINEL_TOKENS[0])
+    monkeypatch.setenv("VREF_TEST_BARE_TOKEN", SENTINEL_TOKENS[2])
+    monkeypatch.delenv("VREF_UNSET_TOKEN", raising=False)
+
+    registry = LLMRegistry.from_entries(
+        [
+            {
+                "llm_model": "deepseek-ai/DeepSeek-V4.1-Flash(deepseek-flash,ds-fast)",
+                "llm_base_url": "https://api.deepseek.com/",
+                "llm_auth_token": "${VREF_TEST_DS_TOKEN}",
+                "llm_type": "openai_completion",
+                "thinking": False,
+            },
+            {
+                "llm_model": "glm-5",
+                "llm_base_url": "https://open.bigmodel.cn/api/paas/v4/",
+                "llm_auth_token": "VREF_TEST_BARE_TOKEN",
+                "llm_type": "openai_completion",
+                "effort": "medium",
+            },
+        ]
+    )
+
+    assert "deepseek-flash" in registry
+    assert "ds-fast" in registry
+    cfg = registry.get("deepseek-flash")
+    assert cfg.model == "deepseek-ai/DeepSeek-V4.1-Flash"
+    assert cfg.auth_token.get_secret_value() == SENTINEL_TOKENS[0]
+    assert cfg.thinking == "none"
+    assert registry.default_model_name == "deepseek-ai/DeepSeek-V4.1-Flash"
+    _assert_no_secrets(json.dumps(registry.list_public()))
+
+    glm = registry.get("glm-5")
+    assert glm.auth_token.get_secret_value() == SENTINEL_TOKENS[2]
+    assert glm.thinking == "medium"
+
+    # Unset ${ENV_VAR} warns and loads empty token without breaking sibling models;
+    # invoking that model raises LLMProviderError cleanly.
+    unset_reg = LLMRegistry.from_entries(
+        [
+            {
+                "llm_model": "broken",
+                "llm_base_url": "https://api.deepseek.com/",
+                "llm_auth_token": "${VREF_UNSET_TOKEN}",
+                "llm_type": "openai_completion",
+            }
+        ]
+    )
+    assert unset_reg.get("broken").auth_token.get_secret_value() == ""
+    with pytest.raises(LLMProviderError, match="auth_token"):
+        await LLMClient(unset_reg.get("broken")).complete_json(system="s", user="u")
+
+    # Custom path base_url does not inject duplicate /v1
+    seen_urls: list[str] = []
+    seen_efforts: list[str | None] = []
+
+    def fallback_handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        body = json.loads(request.content.decode("utf-8"))
+        eff = body.get("reasoning_effort")
+        seen_efforts.append(eff)
+        if eff == "max":
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Invalid reasoning_effort: max. Valid values are: high, low, medium, none, xhigh"
+                    }
+                },
+            )
+        if eff == "xhigh":
+            return httpx.Response(
+                400,
+                json={"error": {"message": "reasoning_effort xhigh is not supported"}},
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"ok": true}'}}], "usage": {"total_tokens": 9}},
+        )
+
+    client = LLMClient(glm, transport=httpx.MockTransport(fallback_handler))
+    r1 = await client.complete_json(
+        system="s",
+        user="u",
+        json_schema={"type": "object"},
+        thinking="max",
+    )
+    r2 = await client.complete_json(
+        system="s",
+        user="u",
+        json_schema={"type": "object"},
+        thinking="max",
+    )
+    assert seen_urls[0] == "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+    # Turn 1 steps down max -> xhigh -> high; turn 2 reuses cached high without retrying
+    assert seen_efforts == ["max", "xhigh", "high", "high"]
+    assert r1.used_schema is True
+    assert r2.used_schema is True
+
+    # Legacy model rejecting reasoning_effort=none falls back to omitting field & caches None
+    legacy_efforts: list[str | None] = []
+
+    def legacy_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        eff = body.get("reasoning_effort")
+        legacy_efforts.append(eff)
+        if eff is not None:
+            return httpx.Response(
+                400,
+                json={"error": {"message": "Unrecognized request argument supplied: reasoning_effort"}},
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"ok": true}'}}], "usage": {"total_tokens": 7}},
+        )
+
+    legacy_client = LLMClient(cfg, transport=httpx.MockTransport(legacy_handler))
+    await legacy_client.complete_json(system="s", user="u", json_schema={"type": "object"}, thinking="none")
+    await legacy_client.complete_json(system="s", user="u", json_schema={"type": "object"}, thinking="none")
+    assert legacy_efforts == ["none", None, None]

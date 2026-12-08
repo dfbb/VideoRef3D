@@ -439,6 +439,7 @@ export async function runMultiPassExport(
   deps: ExportDependencies = {},
 ): Promise<ExportResult> {
   const startedAt = Date.now();
+  const resolvedJobId = options.jobId?.trim() || `local_${project.id}_${Date.now()}`;
   const artifacts: ExportArtifact[] = [];
   const uploaded: string[] = [];
   let entityIds: Record<string, string> | undefined;
@@ -515,8 +516,7 @@ export async function runMultiPassExport(
       downloadFile(blob, filename);
     }
     if (options.uploadToServer) {
-      const jobId = options.jobId?.trim() || `local_${project.id}_${Date.now()}`;
-      await uploader(jobId, filename, blob, contentType);
+      await uploader(resolvedJobId, filename, blob, contentType);
       uploaded.push(filename);
     }
   };

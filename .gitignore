@@ -13,6 +13,7 @@ motion_lib/embeddings.npy
 motion_lib/embedding_ids.json
 exports/
 projects/
+assets/motion_data/
 
 # Python
 .venv/
@@ -35,3 +36,4 @@ frontend/.vite/
 .DS_Store
 *.swp
 *.log
+3rd/

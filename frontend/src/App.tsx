@@ -466,7 +466,9 @@ export const App: React.FC = () => {
   }, [refreshMissingClips]);
 
   // Mount imperative Three.js SceneController (single RAF loop)
+  const hasProject = Boolean(project);
   useEffect(() => {
+    if (!hasProject) return;
     const canvas = canvasRef.current;
     const host = viewportHostRef.current;
     if (!canvas || !host) return;
@@ -554,7 +556,7 @@ export const App: React.FC = () => {
       ctrl.dispose();
       controllerRef.current = null;
     };
-  }, [dispatchPatch, transformEventToOps]);
+  }, [hasProject, dispatchPatch, transformEventToOps]);
 
   // Sync project schema changes into SceneController
   useEffect(() => {
