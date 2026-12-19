@@ -355,8 +355,11 @@ export interface BeatSpec {
   defender?: string | null;
   category: ActionCategory;
   query: string;
+  defender_query?: string;
+  generator?: 'auto' | 'hymotion' | 'kimodo' | 'library';
   tags: string[];
   waypoints_2d: Vec2[];
+  altitude_y?: number[];
   blend_in_frames: number;
   hand_pose?: HandPosePreset | null;
   contact?: ContactSpec | null;

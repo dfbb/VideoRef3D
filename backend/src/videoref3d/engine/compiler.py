@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
+from videoref3d.engine.contact_ik import apply_contact_refinement
 from videoref3d.engine.inertialize import inertialize_quat_track, inertialize_vec3_track
 from videoref3d.motions.clip_io import MotionClip, compute_foot_contact
 from videoref3d.motions.quat import (
@@ -80,6 +82,59 @@ def _smoothstep(u: np.ndarray | float) -> np.ndarray | float:
     return u * u * (3.0 - 2.0 * u)
 
 
+def _apply_altitude_curve(
+    root_pos: np.ndarray,
+    alt_curve: np.ndarray,
+    alt_spec: Sequence[float],
+    actor_height_m: float,
+) -> None:
+    """Apply ``alt_curve`` onto ``root_pos[:, 1]``, stripping redundant clip-native flight offset."""
+    if root_pos.shape[0] == 0:
+        return
+    if alt_spec:
+        h_scale = float(actor_height_m) / VREF22_CANONICAL_HEIGHT_M
+        hip_cap = VREF22_HIP_HEIGHT_M * h_scale + 0.35
+        if float(root_pos[0, 1]) > hip_cap + 0.35 or float(root_pos[-1, 1]) > hip_cap + 0.35:
+            root_pos[:, 1] = np.minimum(root_pos[:, 1], hip_cap)
+    root_pos[:, 1] += alt_curve
+    root_pos[:, 1] = np.maximum(0.20, root_pos[:, 1])
+
+
+def _eval_altitude_curve(
+    altitude_y: Sequence[float],
+    start_y: float,
+    num_frames: int,
+    hit_offset: int | None = None,
+) -> tuple[np.ndarray, float]:
+    """Evaluate a smooth per-frame vertical baseline altitude curve (meters above floor).
+
+    Returns ``(y_curve (num_frames,) float64, final_y float)``.
+    """
+    if num_frames <= 0:
+        return np.zeros((0,), dtype=np.float64), float(start_y)
+    if not altitude_y:
+        return np.full((num_frames,), float(start_y), dtype=np.float64), float(start_y)
+
+    pts = [float(v) for v in altitude_y]
+    if len(pts) == 1:
+        end_y = pts[0]
+        if num_frames == 1 or abs(end_y - start_y) < 1e-6:
+            return np.full((num_frames,), end_y, dtype=np.float64), end_y
+        reach = int(hit_offset) if (hit_offset is not None and 1 <= hit_offset < num_frames) else (num_frames - 1)
+        t = np.clip(np.arange(num_frames, dtype=np.float64) / float(max(reach, 1)), 0.0, 1.0)
+        curve = start_y + (end_y - start_y) * np.asarray(_smoothstep(t), dtype=np.float64)
+        return curve, end_y
+
+    n_seg = len(pts) - 1
+    u_global = np.linspace(0.0, float(n_seg), num_frames, dtype=np.float64)
+    seg_idx = np.clip(np.floor(u_global).astype(np.int64), 0, n_seg - 1)
+    u_local = np.clip(u_global - seg_idx.astype(np.float64), 0.0, 1.0)
+    y0 = np.asarray([pts[i] for i in seg_idx], dtype=np.float64)
+    y1 = np.asarray([pts[i + 1] for i in seg_idx], dtype=np.float64)
+    curve = y0 + (y1 - y0) * np.asarray(_smoothstep(u_local), dtype=np.float64)
+    return curve, float(pts[-1])
+
+
 def build_hitstop_time_map(beat_len: int, hit_offset: int, hitstop_frames: int) -> np.ndarray:
     """Build monotonic non-decreasing ``(beat_len,)`` source-frame indices absorbing hitstop in-beat.
 
@@ -129,9 +184,19 @@ def build_hitstop_time_map(beat_len: int, hit_offset: int, hitstop_frames: int) 
     hold_end = float(h0) + hold_advance
     tau[h0 : h1 + 1] = np.linspace(float(h0), hold_end, hs, dtype=np.float64)
 
-    # Follow-through [h1 .. n - 1]: compress remaining source range smoothly to exact end_val
+    # Follow-through [h1 .. n - 1]: smooth slow-mo ramp from ~0.25x up to normal pace
     rem = n - 1 - h1
-    tau[h1:] = np.linspace(hold_end, end_val, rem + 1, dtype=np.float64)
+    if rem >= 3:
+        ramp_len = min(4, rem)
+        step_weights = np.ones((rem,), dtype=np.float64)
+        for k in range(ramp_len):
+            u = float(k + 1) / float(ramp_len + 1)
+            step_weights[k] = 0.25 + 0.75 * float(_smoothstep(u))
+        cum = np.concatenate(([0.0], np.cumsum(step_weights)))
+        cum /= max(float(cum[-1]), 1e-9)
+        tau[h1:] = hold_end + (end_val - hold_end) * cum
+    else:
+        tau[h1:] = np.linspace(hold_end, end_val, rem + 1, dtype=np.float64)
 
     tau[0] = 0.0
     tau[-1] = end_val
@@ -638,13 +703,15 @@ def compile_actor_tracks(
             )
             ayaw = cur_yaw[aid]
 
+            alt_spec = list(beat.altitude_y)
+            alt_curve, next_base_y = _eval_altitude_curve(alt_spec, base_y[aid], beat_len, hit_offset=hit_offset)
             src_rp, src_dr, src_fc, src_fg, end_yaw = _sample_clip_segment(
                 clip,
                 beat_len,
                 actors_map[aid],
                 anchor,
                 ayaw,
-                base_y[aid],
+                0.0,
                 trim_start=trim_s,
                 trim_end=trim_e,
                 speed=speed,
@@ -652,6 +719,8 @@ def compile_actor_tracks(
                 hitstop_frames=hitstop_frames,
                 waypoints_2d=beat.waypoints_2d,
             )
+            _apply_altitude_curve(src_rp, alt_curve, alt_spec, actors_map[aid].height_m)
+            base_y[aid] = next_base_y
             _write_with_blend(
                 root_pos[aid],
                 delta_rot[aid],
@@ -783,6 +852,18 @@ def compile_actor_tracks(
                                 suggestion="Insert a transitional locomotion beat to close the gap.",
                             )
                         )
+            else:
+                # Non-rigid pair (e.g. dual-engine HY-Motion + Kimodo or independently retrieved clips):
+                # ensure both fighters face each other cleanly before starting the exchange.
+                dx_f = def_anchor[0] - atk_anchor[0]
+                dz_f = def_anchor[1] - atk_anchor[1]
+                if math.hypot(dx_f, dz_f) > 0.15:
+                    face_atk_to_def = math.atan2(dx_f, dz_f)
+                    face_def_to_atk = _wrap_angle_rad(face_atk_to_def + math.pi)
+                    if not is_path_locked(f"cast.{atk_id}", project.locks):
+                        atk_yaw = face_atk_to_def
+                    if not is_path_locked(f"cast.{def_id}", project.locks):
+                        def_yaw = face_def_to_atk
 
             atk_clip_id = res.clip_id if res else None
             def_clip_id = res.partner_clip_id if res else None
@@ -791,32 +872,55 @@ def compile_actor_tracks(
             atk_clip = clips.get(atk_clip_id) if atk_clip_id else None
             def_clip = clips.get(def_clip_id) if def_clip_id else None
 
+            atk_alt_spec = list(beat.altitude_y)
+            def_alt_spec: list[float] = []
+            # Auto air-to-ground descent fallback: if a paired contact beat starts with >0.5m
+            # vertical separation and no explicit altitude_y, smoothly dive the airborne actor
+            # down to the opponent's elevation by hit_frame so close combat actually connects.
+            if not atk_alt_spec and beat.contact is not None and abs(base_y[atk_id] - base_y[def_id]) > 0.5:
+                if base_y[atk_id] > base_y[def_id]:
+                    atk_alt_spec = [base_y[def_id]]
+                else:
+                    def_alt_spec = [base_y[atk_id]]
+
+            atk_alt_curve, atk_next_base_y = _eval_altitude_curve(
+                atk_alt_spec, base_y[atk_id], beat_len, hit_offset=hit_offset
+            )
+            def_alt_curve, def_next_base_y = _eval_altitude_curve(
+                def_alt_spec, base_y[def_id], beat_len, hit_offset=hit_offset
+            )
+
             atk_rp, atk_dr, atk_fc, atk_fg, atk_end_yaw = _sample_clip_segment(
                 atk_clip,
                 beat_len,
                 actors_map[atk_id],
                 atk_anchor,
                 atk_yaw,
-                base_y[atk_id],
+                0.0,
                 trim_start=trim_s,
                 trim_end=trim_e,
                 speed=speed,
                 hit_offset=hit_offset,
                 hitstop_frames=hitstop_frames,
             )
+            _apply_altitude_curve(atk_rp, atk_alt_curve, atk_alt_spec, actors_map[atk_id].height_m)
+            base_y[atk_id] = atk_next_base_y
+
             def_rp, def_dr, def_fc, def_fg, def_end_yaw = _sample_clip_segment(
                 def_clip,
                 beat_len,
                 actors_map[def_id],
                 def_anchor,
                 def_yaw,
-                base_y[def_id],
+                0.0,
                 trim_start=trim_s,
                 trim_end=trim_e,
                 speed=speed,
                 hit_offset=hit_offset,
                 hitstop_frames=hitstop_frames,
             )
+            _apply_altitude_curve(def_rp, def_alt_curve, def_alt_spec, actors_map[def_id].height_m)
+            base_y[def_id] = def_next_base_y
 
             _write_with_blend(
                 root_pos[atk_id],
@@ -877,6 +981,10 @@ def compile_actor_tracks(
     # Hold final pose through trailing gap up to duration_frames
     for aid in sim_ids:
         _fill_hold_gap(aid, t_len)
+
+    # Apply pre-QA contact distance alignment, 2-Bone analytical limb IK, and hit recoil
+    if contact_events:
+        apply_contact_refinement(project, root_pos, delta_rot, height_scales, contact_events)
 
     # Filter outputs to requested actor_ids & run canonical FK
     out_rp: dict[str, np.ndarray] = {}

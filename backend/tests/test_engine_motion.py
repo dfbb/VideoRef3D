@@ -1321,3 +1321,213 @@ def test_qa_jerk_spike_detects_glitch_and_exempts_hitstop() -> None:
     run_kinematic_qa(proj_ov, comp_ov, empty_props, mutate=True)
     assert np.array_equal(comp_ov.delta_rot["A"][10, VREF22_INDEX["RightArm"]], ov_arm_before)
     assert np.array_equal(comp_ov.delta_rot["B"][5], locked_b5_before)
+
+
+def test_two_bone_ik_reaches_target_within_tolerance() -> None:
+    """Analytical 2-Bone IK reaches a feasible 3D hand target within 1.5 cm with zero NaNs."""
+    from videoref3d.engine.contact_ik import solve_two_bone_ik_frame
+
+    rp = np.array([[0.0, 0.95, 0.0]], dtype=np.float32)
+    dr = q_identity((1, 22), dtype=np.float32)
+    wp, wr = forward_kinematics(rp, dr)
+
+    shoulder = wp[0, VREF22_INDEX["RightArm"]].astype(np.float64)
+    # Feasible target 0.42m forward and slightly below shoulder
+    target = shoulder + np.array([0.05, -0.05, 0.42], dtype=np.float64)
+
+    dr_new = solve_two_bone_ik_frame(dr[0], wp[0], wr[0], end_bone="RightHand", target_world_pos=target, weight=1.0)
+    assert dr_new is not None
+    assert np.all(np.isfinite(dr_new))
+
+    wp_new, _ = forward_kinematics(rp, dr_new[np.newaxis, :, :].astype(np.float32))
+    err_m = float(np.linalg.norm(wp_new[0, VREF22_INDEX["RightHand"]] - target))
+    assert err_m < 0.015, f"2-Bone IK residual error too large: {err_m:.4f} m"
+
+
+def test_contact_refinement_closes_air_punch_and_respects_locks() -> None:
+    """Contact refinement closes wide air-punch gaps smoothly and strictly skips locked beats."""
+    clip_a = _make_standing_clip("stand_a", num_frames=48, disp_z=0.1)
+    clip_b = _make_standing_clip("stand_b", num_frames=48, disp_z=0.0)
+    clips_map = {"stand_a": clip_a, "stand_b": clip_b}
+
+    proj = ProjectState(
+        id="proj_ik_test",
+        name="IK Close Test",
+        duration_frames=48,
+        cast=[
+            ActorSpec(id="A", spawn=SpawnSpec(position=(-0.9, 0.0, 0.0), yaw_deg=90.0)),
+            ActorSpec(id="B", spawn=SpawnSpec(position=(0.9, 0.0, 0.0), yaw_deg=-90.0)),
+        ],
+        beats=[
+            BeatSpec(
+                id="b_strike",
+                frames=FrameRange(start=0, end=48),
+                mode="paired",
+                attacker="A",
+                defender="B",
+                category="paired_strike",
+                contact=ContactSpec(
+                    hit_frame=24,
+                    bone_a="RightHand",
+                    bone_b="Head",
+                    target_dist_m=0.08,
+                    impulse_shake=0.4,
+                ),
+                resolution=BeatResolution(clip_id="stand_a", partner_clip_id="stand_b", status="matched"),
+            )
+        ],
+    )
+
+    compiled = compile_actor_tracks(proj, clips_map, {})
+    dist_refined = float(
+        np.linalg.norm(
+            compiled.world_pos["A"][24, VREF22_INDEX["RightHand"]]
+            - compiled.world_pos["B"][24, VREF22_INDEX["Head"]]
+        )
+    )
+    assert dist_refined < 0.35, f"Expected air-punch gap closed into reach envelope, got {dist_refined:.3f} m"
+
+    # When beat is locked, contact refinement must leave actors at their original wide separation
+    proj_locked = proj.model_copy(update={"locks": [LockEntry(path="beat.b_strike", locked_by="user")]})
+    compiled_locked = compile_actor_tracks(proj_locked, clips_map, {})
+    dist_locked = float(
+        np.linalg.norm(
+            compiled_locked.world_pos["A"][24, VREF22_INDEX["RightHand"]]
+            - compiled_locked.world_pos["B"][24, VREF22_INDEX["Head"]]
+        )
+    )
+    assert dist_locked > 1.2, f"Locked beat should not be shifted by contact refinement, got {dist_locked:.3f} m"
+
+
+def test_altitude_y_trajectory_and_auto_air_to_ground_descent() -> None:
+    """Explicit altitude_y smoothly animates flight/dive/takeoff, and aerial paired contact auto-descends."""
+    clip_a = _make_standing_clip("stand_a", num_frames=48, disp_z=0.1)
+    clip_b = _make_standing_clip("stand_b", num_frames=48, disp_z=0.0)
+    clips_map = {"stand_a": clip_a, "stand_b": clip_b}
+
+    proj = ProjectState(
+        id="proj_alt_test",
+        name="Air to Ground",
+        duration_frames=120,
+        cast=[
+            ActorSpec(id="A", spawn=SpawnSpec(position=(-1.0, 5.0, 0.0), yaw_deg=90.0)),
+            ActorSpec(id="B", spawn=SpawnSpec(position=(1.0, 0.0, 0.0), yaw_deg=-90.0)),
+        ],
+        beats=[
+            BeatSpec(
+                id="b_hover",
+                frames=FrameRange(start=0, end=24),
+                mode="single",
+                actor_id="A",
+                category="idle",
+                altitude_y=[5.0, 5.0],
+                resolution=BeatResolution(clip_id="stand_a", status="matched"),
+            ),
+            BeatSpec(
+                id="b_dive",
+                frames=FrameRange(start=24, end=72),
+                mode="paired",
+                attacker="A",
+                defender="B",
+                category="paired_strike",
+                altitude_y=[5.0, 0.0],
+                contact=ContactSpec(hit_frame=56, bone_a="RightHand", bone_b="Chest", target_dist_m=0.08),
+                resolution=BeatResolution(clip_id="stand_a", partner_clip_id="stand_b", status="matched"),
+            ),
+            BeatSpec(
+                id="b_ascend",
+                frames=FrameRange(start=72, end=120),
+                mode="single",
+                actor_id="A",
+                category="acrobatic",
+                altitude_y=[0.0, 3.0],
+                resolution=BeatResolution(clip_id="stand_a", status="matched"),
+            ),
+        ],
+    )
+    compiled = compile_actor_tracks(proj, clips_map, {})
+    ay = compiled.root_pos["A"][:, 1]
+    assert float(ay[10]) == pytest.approx(6.0, abs=0.15)
+    assert float(ay[71]) == pytest.approx(1.0, abs=0.15)
+    assert float(ay[119]) == pytest.approx(4.0, abs=0.15)
+
+    # Even without explicit altitude_y, an aerial attacker in a paired contact beat descends to defender height
+    proj_auto = ProjectState(
+        id="proj_auto_dive",
+        name="Auto Air to Ground",
+        duration_frames=72,
+        cast=[
+            ActorSpec(id="A", spawn=SpawnSpec(position=(-1.0, 5.0, 0.0), yaw_deg=90.0)),
+            ActorSpec(id="B", spawn=SpawnSpec(position=(1.0, 0.0, 0.0), yaw_deg=-90.0)),
+        ],
+        beats=[
+            BeatSpec(
+                id="b_hover",
+                frames=FrameRange(start=0, end=24),
+                mode="single",
+                actor_id="A",
+                category="idle",
+                resolution=BeatResolution(clip_id="stand_a", status="matched"),
+            ),
+            BeatSpec(
+                id="b_clash",
+                frames=FrameRange(start=24, end=72),
+                mode="paired",
+                attacker="A",
+                defender="B",
+                category="paired_strike",
+                contact=ContactSpec(hit_frame=48, bone_a="RightHand", bone_b="Chest", target_dist_m=0.08),
+                resolution=BeatResolution(clip_id="stand_a", partner_clip_id="stand_b", status="matched"),
+            ),
+        ],
+    )
+    compiled_auto = compile_actor_tracks(proj_auto, clips_map, {})
+    ay_auto = compiled_auto.root_pos["A"][:, 1]
+    assert float(ay_auto[10]) > 5.5
+    assert float(ay_auto[48]) < 1.5, f"Expected aerial attacker to descend to ground by hit_frame, got y={ay_auto[48]:.2f}"
+    assert float(ay_auto[71]) < 1.5
+
+
+def test_altitude_y_does_not_double_stack_high_dive_clip() -> None:
+    """Clips whose native root_pos already starts airborne (e.g. 8.5m dive) must not double-stack altitude_y."""
+    clip_hover = _make_standing_clip("hover", num_frames=24, disp_z=0.0)
+    clip_dive = _make_standing_clip("high_dive", num_frames=48, disp_z=0.5)
+    clip_dive.metadata["is_loopable"] = False
+    # Simulate HY-Motion dive clip starting at 8.5m and landing at 0.7m
+    clip_dive.root_pos[:, 1] = np.linspace(8.5, 0.7, 48, dtype=np.float32)
+    clip_def = _make_standing_clip("defend", num_frames=48, disp_z=0.0)
+    proj = ProjectState(
+        id="proj_no_double_stack",
+        name="No Double Stack",
+        duration_frames=72,
+        cast=[
+            ActorSpec(id="A", spawn=SpawnSpec(position=(0.0, 5.0, 0.0), yaw_deg=0.0)),
+            ActorSpec(id="B", spawn=SpawnSpec(position=(0.0, 0.0, 2.0), yaw_deg=180.0)),
+        ],
+        beats=[
+            BeatSpec(
+                id="b1",
+                frames=FrameRange(start=0, end=24),
+                mode="single",
+                actor_id="A",
+                category="idle",
+                altitude_y=[5.0, 5.0],
+                resolution=BeatResolution(clip_id="hover", status="matched"),
+            ),
+            BeatSpec(
+                id="b2",
+                frames=FrameRange(start=24, end=72),
+                mode="paired",
+                attacker="A",
+                defender="B",
+                category="paired_strike",
+                altitude_y=[5.0, 0.0],
+                contact=ContactSpec(hit_frame=56, bone_a="RightHand", bone_b="Chest", target_dist_m=0.08),
+                resolution=BeatResolution(clip_id="high_dive", partner_clip_id="defend", status="matched"),
+            ),
+        ],
+    )
+    compiled = compile_actor_tracks(proj, {"hover": clip_hover, "high_dive": clip_dive, "defend": clip_def}, {})
+    ay = compiled.root_pos["A"][:, 1]
+    assert float(ay.max()) < 7.2, f"altitude_y double-stacked clip height to {ay.max():.2f}m"
+    assert float(ay[71]) < 1.5, f"Expected dive to land near ground, got {ay[71]:.2f}m"

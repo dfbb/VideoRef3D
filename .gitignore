@@ -6,6 +6,7 @@ config.yaml
 
 # Local runtime, 3D models & motion assets (keep assets/rig_profiles/*.json only)
 motion_lib/
+kimodo-local/
 assets/mannequins/
 assets/motion_data/
 exports/

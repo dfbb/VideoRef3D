@@ -310,6 +310,12 @@ class HybridRetriever:
                     else None
                 )
                 cat_match = (pair.category == category or atk.category == category) if category else None
+                # Prevent unrelated pairs (e.g. sitting/idle _a/_b pairs) from hijacking paired combat queries
+                if has_query:
+                    has_text_hit = s_fts >= 0.18 or (s_sem is not None and s_sem >= 0.42)
+                    has_valid_cat = bool(cat_match) and (pair.category not in ("idle", "gesture"))
+                    if not has_text_hit and not has_valid_cat:
+                        continue
                 score = self._compute_composite(
                     s_sem=s_sem,
                     s_fts=s_fts,

@@ -15,6 +15,7 @@ import os
 import re
 import uuid
 from contextlib import asynccontextmanager, suppress
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -42,6 +43,8 @@ from videoref3d.engine.exporters import (
 )
 from videoref3d.engine.layout import project_from_shot_dsl
 from videoref3d.engine.session import ApplyResult, ProjectSession, RevConflictError
+from videoref3d.generators.clients import GeneratorConfig
+from videoref3d.generators.router import GenerativeMotionRouter
 from videoref3d.llm.config import LLMRegistry, ThinkingMode
 from videoref3d.llm.planner import DirectorPlanner
 from videoref3d.llm.providers import LLMProviderError
@@ -208,6 +211,7 @@ class LLMPlanRequest(BaseModel):
     seed: StrictInt | None = None
     model: str | None = None
     thinking: ThinkingMode | None = None
+    motion_mode: Literal["auto", "generate", "library"] = "auto"
 
 
 class LLMPatchRequest(BaseModel):
@@ -292,6 +296,11 @@ class ServerState:
 
         self.default_model: str | None = self.registry.default_model_name
         self.thinking: ThinkingMode = "none"
+        env_mm = os.environ.get("VIDEOREF3D_MOTION_MODE", "library").strip().lower()
+        self.motion_mode: Literal["generate", "library"] = (
+            "generate" if env_mm == "generate" else "library"
+        )
+        self.generator_config = GeneratorConfig.from_env()
         self.default_export: dict[str, Any] = {
             "width": 1280,
             "height": 720,
@@ -731,6 +740,21 @@ def create_app(
 
     # ---- Motions ----
 
+    @app.get("/api/generators/status")
+    async def generators_status() -> dict[str, Any]:
+        router = GenerativeMotionRouter(
+            state.store,
+            state.motion_lib_dir,
+            config=state.generator_config,
+        )
+        avail = await router.probe_backends()
+        return {
+            "motion_mode": state.motion_mode,
+            "hymotion_url": state.generator_config.hymotion_url,
+            "kimodo_url": state.generator_config.kimodo_url,
+            "backends": avail,
+        }
+
     @app.get("/api/motions/search")
     async def search_motions(
         q: str = Query(default=""),
@@ -866,6 +890,19 @@ def create_app(
                 source_prompt=body.prompt,
                 seed=seed,
             )
+            gen_trace: list[dict[str, Any]] = []
+            effective_mode = state.motion_mode if body.motion_mode == "auto" else body.motion_mode
+            if effective_mode == "generate":
+                gen_router = GenerativeMotionRouter(
+                    state.store,
+                    state.motion_lib_dir,
+                    config=state.generator_config,
+                    llm_registry=state.registry,
+                )
+                resolved, trace_entries = await gen_router.resolve_project_beats(resolved)
+                gen_trace = [asdict(t) for t in trace_entries]
+                if trace_entries:
+                    state.retriever.invalidate_cache()
             resolved = resolved.model_copy(update={"rev": prev_rev + 1})
             session = ProjectSession(resolved, store=state.store, cache=state.clip_cache)
             state.sessions[safe_id] = session
@@ -889,6 +926,8 @@ def create_app(
                 "repairs_used": int(plan_res.repairs_used),
                 "fallback_used": bool(plan_res.fallback_used),
                 "usage": dict(plan_res.usage),
+                "motion_mode": effective_mode,
+                "generation_trace": gen_trace,
             }
 
     @app.post("/api/projects/{project_id}/llm/patch", response_model=None)

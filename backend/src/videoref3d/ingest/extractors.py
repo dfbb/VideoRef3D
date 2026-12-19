@@ -1006,7 +1006,11 @@ class KimodoNpzExtractor:
             if "foot_contacts" in keys:
                 fc_arr = np.asarray(z["foot_contacts"], dtype=np.float32)
                 if fc_arr.ndim == 2 and fc_arr.shape[0] == t_len:
-                    if fc_arr.shape[1] == 4:
+                    if fc_arr.shape[1] == 6:
+                        left_fc = np.max(fc_arr[:, 0:3], axis=1)
+                        right_fc = np.max(fc_arr[:, 3:6], axis=1)
+                        source_foot_contacts = np.stack((left_fc, right_fc), axis=1).astype(np.float32)
+                    elif fc_arr.shape[1] == 4:
                         left_fc = np.max(fc_arr[:, 0:2], axis=1)
                         right_fc = np.max(fc_arr[:, 2:4], axis=1)
                         source_foot_contacts = np.stack((left_fc, right_fc), axis=1).astype(np.float32)
@@ -1048,7 +1052,8 @@ def _build_smplx_topology(num_joints: int) -> tuple[list[str], list[int]]:
     parents = list(_SMPLX_BODY_PARENTS)
     if num_joints < 22:
         raise ValueError(f"SMPL-X poses require at least 22 joints (66 floats), got {num_joints}")
-    if num_joints > 22:
+    # SMPL-H (e.g. HY-Motion-1.0) has exactly 52 joints = 22 body + 30 hand (no 3 face joints)
+    if num_joints > 22 and num_joints != 52:
         extra_face = [("jaw", 15), ("left_eye_smplhf", 15), ("right_eye_smplhf", 15)]
         for nm, par in extra_face:
             if len(names) < num_joints:
@@ -1121,16 +1126,35 @@ def _extract_single_smplx_dict(
     if t_len == 0:
         raise ValueError("SMPL-X motion contains 0 frames")
 
+    # Some SMPL-H exporters (e.g. HY-Motion-1.0) also supply Rh=(T,3); merge if root pose is zeroed
+    if "Rh" in data:
+        rh = np.asarray(data["Rh"], dtype=np.float64)
+        if rh.shape == (t_len, 3) and float(np.max(np.abs(aa[:, 0]))) < 1e-6 and float(np.max(np.abs(rh))) > 1e-6:
+            aa = aa.copy()
+            aa[:, 0] = rh
+
     bone_names, parents = _build_smplx_topology(n_joints)
     local_rot = _axis_angle_to_quat_xyzw(aa)
     rest_pos = _build_canonical_rest_pos(bone_names, _SMPLX_TO_VREF22)
     rest_rot = q_identity((n_joints,), dtype=np.float32)
 
     trans: np.ndarray | None = None
-    for tk in ("trans", "transl", "root_pos"):
-        if tk in data:
-            trans = np.asarray(data[tk], dtype=np.float32)
-            break
+    # Prefer true world pelvis from keypoints3d[:, 0] when present (HY-Motion trans carries ~0.19m template offset)
+    if "keypoints3d" in data:
+        kp3d = np.asarray(data["keypoints3d"], dtype=np.float32)
+        if (
+            kp3d.ndim == 3
+            and kp3d.shape[0] == t_len
+            and kp3d.shape[1] >= 22
+            and kp3d.shape[2] == 3
+            and np.all(np.isfinite(kp3d[:, 0]))
+        ):
+            trans = kp3d[:, 0].copy()
+    if trans is None:
+        for tk in ("trans", "transl", "root_pos"):
+            if tk in data:
+                trans = np.asarray(data[tk], dtype=np.float32)
+                break
     if trans is None:
         trans = np.tile(np.array([[0.0, VREF22_HIP_HEIGHT_M, 0.0]], dtype=np.float32), (t_len, 1))
     if trans.shape != (t_len, 3):

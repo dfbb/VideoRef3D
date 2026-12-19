@@ -615,10 +615,27 @@ def project_from_shot_dsl(
                 source_prompt=source_prompt,
             )
             top = res.candidates[0] if res.candidates else None
+            partner_cid = res.best_partner_clip_id if beat.mode == "paired" else None
+            if beat.mode == "paired" and not partner_cid:
+                def_q = beat.defender_query.strip() or f"{beat.category.replace('_', ' ')} block dodge react"
+                def_prev = prev_exit.get(beat.defender) if beat.defender else None
+                def_res = retriever.search(
+                    query=def_q,
+                    category="combat_block" if beat.category == "paired_strike" else beat.category,
+                    paired=False,
+                    target_duration_frames=beat.frames.duration,
+                    prev_exit_feat=def_prev,
+                    limit=3,
+                    log_missing=False,
+                    source_prompt=source_prompt,
+                )
+                if def_res.candidates:
+                    partner_cid = def_res.candidates[0].clip_id
+
             beat.resolution = BeatResolution(
                 clip_id=top.clip_id if top is not None else None,
-                partner_clip_id=res.best_partner_clip_id if beat.mode == "paired" else None,
-                pair_id=res.best_pair_id if beat.mode == "paired" else (top.pair_id if top else None),
+                partner_clip_id=partner_cid,
+                pair_id=res.best_pair_id if (beat.mode == "paired" and res.best_partner_clip_id) else (top.pair_id if top else None),
                 score=float(top.score) if top is not None else 0.0,
                 status="placeholder" if (res.is_placeholder or top is None) else "matched",
                 candidates_top5=list(res.candidates[:5]),
@@ -628,8 +645,8 @@ def project_from_shot_dsl(
                 rec = retriever.store.get_clip(top.clip_id)
                 if rec is not None:
                     prev_exit[primary_actor] = rec.exit_feat_array()
-            if beat.mode == "paired" and beat.defender and res.best_partner_clip_id:
-                rec_d = retriever.store.get_clip(res.best_partner_clip_id)
+            if beat.mode == "paired" and beat.defender and partner_cid:
+                rec_d = retriever.store.get_clip(partner_cid)
                 if rec_d is not None:
                     prev_exit[beat.defender] = rec_d.exit_feat_array()
 

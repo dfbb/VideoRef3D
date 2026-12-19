@@ -26,6 +26,7 @@ import {
   findCanonicalBoneMapping,
   normalizeRootScale,
   quatConjugate,
+  quatFromUnitVectors,
   quatMultiply,
   quatNormalize,
   splitTwistRoll,
@@ -610,6 +611,13 @@ export class MannequinInstance {
       ? findCanonicalBoneMapping(boneNames, detected)
       : new Map<string, string>();
 
+    // Calibrate A-pose skinned rigs (e.g. kimodo-soma77.glb, ue5-manny.glb) to canonical T-pose
+    // BEFORE sampling restLocalQuat / parentRestWorldQuat. GLTF inverseBindMatrices stay untouched
+    // so Three.js LBS skinning stays exact while T-pose canonical deltas never double-rotate arms.
+    if (!this._isRigidFlat && detected) {
+      this.calibrateRigToCanonicalTPose(sceneRoot, detected, mapping, nodeByName, skinnedMeshes);
+    }
+
     const makeBoundBone = (node: THREE.Object3D): BoundBone => {
       const parentWorldQ = new THREE.Quaternion();
       if (node.parent) {
@@ -743,6 +751,7 @@ export class MannequinInstance {
     }
 
     // Bind optional finger bones for `fingerRotXyzw`
+    const isSoma77Profile = detected?.name === 'soma77';
     for (const fName of FINGER_CHAIN_NAMES) {
       const rawName =
         findBoneByStrippedName(boneNames, fName, detected?.strip_suffix_regex) ??
@@ -750,7 +759,15 @@ export class MannequinInstance {
       if (rawName) {
         const node = nodeByName.get(rawName);
         if (node) {
-          this._fingerBones.push(makeBoundBone(node));
+          const bound = makeBoundBone(node);
+          if (isSoma77Profile) {
+            // Keep natural curved A-pose fingers untouched when fingerRotXyzw is absent,
+            // but apply canonical T-pose finger presets relative to SOMA-77 neutral T-pose.
+            bound.restLocalQuat = IDENTITY_QUAT;
+            bound.parentRestWorldQuat = IDENTITY_QUAT;
+            bound.restWorldQuat = IDENTITY_QUAT;
+          }
+          this._fingerBones.push(bound);
         }
       }
     }
@@ -805,6 +822,110 @@ export class MannequinInstance {
       );
     } else {
       this.applySpawnPose();
+    }
+  }
+
+  /**
+   * Aligns skinned rigs authored in an A-pose bind pose (`kimodo-soma77.glb`, `ue5-manny.glb`,
+   * external A-pose glTF assets) into canonical Y-up `+Z`-forward T-pose before capturing
+   * `restLocalQuat` / `parentRestWorldQuat`. Leaves `SkinnedMesh.skeleton.boneInverses` intact
+   * so LBS skinning remains exact against the mesh's original bind pose.
+   */
+  private calibrateRigToCanonicalTPose(
+    sceneRoot: THREE.Object3D,
+    profile: RigProfile,
+    mapping: Map<string, string>,
+    nodeByName: Map<string, THREE.Object3D>,
+    skinnedMeshes: readonly THREE.SkinnedMesh[],
+  ): void {
+    if (profile.name === 'soma77') {
+      // SOMA-77's canonical T-pose (`somaskel77_standard_tpose.bvh`) has identity local rotations
+      // on every joint (verified <= 1e-6 m against VREF22_REST_OFFSETS). Reset all non-finger
+      // body joints (including intermediate `Neck2` and legs) from skin_standard A-pose to T-pose.
+      const isFingerName = (name: string): boolean =>
+        /(Thumb|Index|Middle|Ring|Pinky)/i.test(name);
+      const bonesToReset = new Set<THREE.Object3D>();
+      for (const sm of skinnedMeshes) {
+        if (sm.skeleton) {
+          for (const b of sm.skeleton.bones) {
+            if (!isFingerName(b.name)) {
+              bonesToReset.add(b);
+            }
+          }
+        }
+      }
+      if (bonesToReset.size === 0) {
+        for (const rawName of mapping.values()) {
+          const node = nodeByName.get(rawName);
+          if (node) bonesToReset.add(node);
+        }
+        const neck2 = nodeByName.get('Neck2');
+        if (neck2) bonesToReset.add(neck2);
+      }
+      for (const bone of bonesToReset) {
+        bone.quaternion.identity();
+      }
+      sceneRoot.updateMatrixWorld(true);
+      return;
+    }
+
+    // General geometric A-pose -> T-pose alignment for non-SOMA skinned rigs (UE5 Manny, etc.).
+    // Calibrates genuine A-pose deviations in (8 deg, 115 deg), leaving T-pose rigs (Mixamo Xbot)
+    // and opposite-facing/synthetic test rigs untouched.
+    const ALIGN_MIN_ANGLE_COS = Math.cos((8 * Math.PI) / 180);
+    const ALIGN_MAX_ANGLE_COS = Math.cos((115 * Math.PI) / 180);
+    const limbTargets: ReadonlyArray<readonly [Vref22JointName, Vref22JointName, Vec3]> = [
+      ['LeftArm', 'LeftForeArm', [1, 0, 0]],
+      ['LeftForeArm', 'LeftHand', [1, 0, 0]],
+      ['RightArm', 'RightForeArm', [-1, 0, 0]],
+      ['RightForeArm', 'RightHand', [-1, 0, 0]],
+      ['LeftLeg', 'LeftShin', [0, -1, 0]],
+      ['LeftShin', 'LeftFoot', [0, -1, 0]],
+      ['RightLeg', 'RightShin', [0, -1, 0]],
+      ['RightShin', 'RightFoot', [0, -1, 0]],
+    ];
+
+    const p0 = new THREE.Vector3();
+    const p1 = new THREE.Vector3();
+    const parentWorldQ = new THREE.Quaternion();
+    let changed = false;
+
+    for (const [startCanon, endCanon, targetDir] of limbTargets) {
+      const startRaw = mapping.get(startCanon);
+      const endRaw = mapping.get(endCanon);
+      if (!startRaw || !endRaw) continue;
+      const startNode = nodeByName.get(startRaw);
+      const endNode = nodeByName.get(endRaw);
+      if (!startNode || !endNode) continue;
+
+      sceneRoot.updateMatrixWorld(true);
+      startNode.getWorldPosition(p0);
+      endNode.getWorldPosition(p1);
+      p1.sub(p0);
+      const len = p1.length();
+      if (len < 1e-4) continue;
+      p1.divideScalar(len);
+
+      const dot = p1.x * targetDir[0] + p1.y * targetDir[1] + p1.z * targetDir[2];
+      if (dot >= ALIGN_MIN_ANGLE_COS || dot <= ALIGN_MAX_ANGLE_COS) continue;
+
+      const qAlign = quatFromUnitVectors([p1.x, p1.y, p1.z], targetDir);
+      if (startNode.parent) {
+        startNode.parent.getWorldQuaternion(parentWorldQ);
+      } else {
+        parentWorldQ.identity();
+      }
+      const alignedLocal = applyDeltaConjugation(
+        toQuatTuple(startNode.quaternion),
+        qAlign,
+        toQuatTuple(parentWorldQ),
+      );
+      startNode.quaternion.set(alignedLocal[0], alignedLocal[1], alignedLocal[2], alignedLocal[3]);
+      changed = true;
+    }
+
+    if (changed) {
+      sceneRoot.updateMatrixWorld(true);
     }
   }
 

@@ -5,6 +5,7 @@ import { VREF22_INDEX, VREF22_JOINTS } from '../../types/project';
 import {
   IDENTITY_QUAT,
   applyDeltaConjugation,
+  computeCanonicalWorldPositions,
   denormalizeRootScale,
   distributeSpineByProfile,
   distributeSpineDelta,
@@ -561,6 +562,230 @@ describe('mannequinMath & shaders', () => {
 
     box.dispose();
     dummyGeom.dispose();
+    inst.dispose();
+  });
+
+  it('calibrates A-pose kimodo-soma77 skinned rig to canonical T-pose so hands never double-rotate or cross behind back', () => {
+    // Reproduces the exact A-pose node rotations stored in assets/mannequins/kimodo-soma77.glb
+    // (derived from NVIDIA SOMA skin_standard.npz bind_rig_transform).
+    const somaScene = new THREE.Group();
+    const makeBone = (name: string, pos: Vec3, rot: QuatXYZW): THREE.Bone => {
+      const b = new THREE.Bone();
+      b.name = name;
+      b.position.set(pos[0], pos[1], pos[2]);
+      b.quaternion.set(rot[0], rot[1], rot[2], rot[3]);
+      return b;
+    };
+
+    const hips = makeBone('Hips', [0, 0.999, -0.051], [0.011, 0, 0.001, 0.9999]);
+    const spine1 = makeBone('Spine1', [-0.000137, 0.050038, -0.000537], [0.003, 0, -0.001, 1]);
+    const spine2 = makeBone('Spine2', [0, 0.071253, -0.000298], [-0.04, -0.001, -0.004, 0.999]);
+    const chest = makeBone('Chest', [0, 0.075501, -0.00816], [0.031, -0.018, 0, 0.999]);
+    const neck1 = makeBone('Neck1', [-0.001817, 0.263113, -0.005533], [0.025, 0.023, 0.006, 0.999]);
+    const neck2 = makeBone('Neck2', [0, 0.077, 0.022], [-0.031, 0.002, -0.006, 0.9995]);
+    const head = makeBone('Head', [0, 0.061383, 0.020563], [0.002, -0.005, 0.001, 1]);
+    const headEnd = makeBone('HeadEnd', [0, 0.16, 0], [0, 0, 0, 1]);
+
+    const lShoulder = makeBone('LeftShoulder', [0.016217, 0.232372, 0.051134], [-0.014, 0.027, -0.082, 0.996]);
+    const lArm = makeBone('LeftArm', [0.149198, 0, -0.055023], [-0.202, 0.054, -0.351, 0.913]);
+    const lForeArm = makeBone('LeftForeArm', [0.287393, 0, -0.000026], [0, -0.218, 0, 0.976]);
+    const lHand = makeBone('LeftHand', [0.27094, 0, 0.000026], [0.154, -0.057, -0.071, 0.984]);
+    const lThumb1 = makeBone('LeftHandThumb1', [0.023, -0.014, 0.032], [-0.042, 0.028, -0.005, 0.999]);
+    const lIndex1 = makeBone('LeftHandIndex1', [0.032, -0.005, 0.023], [-0.022, 0.022, -0.016, 0.999]);
+
+    const rShoulder = makeBone('RightShoulder', [-0.013801, 0.231803, 0.052142], [-0.007, 0.013, 0.085, 0.996]);
+    const rArm = makeBone('RightArm', [-0.150372, 0, -0.055456], [-0.209, -0.057, 0.354, 0.910]);
+    const rForeArm = makeBone('RightForeArm', [-0.287366, 0, -0.000026], [0, 0.220, 0, 0.975]);
+    const rHand = makeBone('RightHand', [-0.271336, 0, 0.000026], [0.157, 0.053, 0.071, 0.984]);
+
+    const lLeg = makeBone('LeftLeg', [0.100432, -0.084345, 0.025957], [-0.048, 0.009, 0.033, 0.998]);
+    const lShin = makeBone('LeftShin', [0, -0.432218, -0.008029], [0.11, 0, 0, 0.994]);
+    const lFoot = makeBone('LeftFoot', [0, -0.421551, -0.034815], [-0.066, 0.089, -0.05, 0.993]);
+    const lToe = makeBone('LeftToeBase', [0, -0.050595, 0.132315], [-0.005, -0.017, 0.014, 1]);
+
+    const rLeg = makeBone('RightLeg', [-0.100473, -0.082953, 0.026203], [-0.047, -0.011, -0.037, 0.998]);
+    const rShin = makeBone('RightShin', [0, -0.433622, -0.008056], [0.11, 0, 0, 0.994]);
+    const rFoot = makeBone('RightFoot', [0, -0.421174, -0.034784], [-0.067, -0.084, 0.051, 0.993]);
+    const rToe = makeBone('RightToeBase', [0, -0.050796, 0.132842], [-0.004, 0.009, -0.012, 1]);
+
+    hips.add(spine1, lLeg, rLeg);
+    spine1.add(spine2);
+    spine2.add(chest);
+    chest.add(neck1, lShoulder, rShoulder);
+    neck1.add(neck2);
+    neck2.add(head);
+    head.add(headEnd);
+    lShoulder.add(lArm);
+    lArm.add(lForeArm);
+    lForeArm.add(lHand);
+    lHand.add(lThumb1, lIndex1);
+    rShoulder.add(rArm);
+    rArm.add(rForeArm);
+    rForeArm.add(rHand);
+    lLeg.add(lShin);
+    lShin.add(lFoot);
+    lFoot.add(lToe);
+    rLeg.add(rShin);
+    rShin.add(rFoot);
+    rFoot.add(rToe);
+    somaScene.add(hips);
+
+    const geom = new THREE.BoxGeometry(0.4, 1.760515, 0.25);
+    geom.translate(0, 0.8802575, 0);
+    const skin = new THREE.SkinnedMesh(geom);
+    skin.bind(
+      new THREE.Skeleton([
+        hips, spine1, spine2, chest, neck1, neck2, head, headEnd,
+        lShoulder, lArm, lForeArm, lHand, lThumb1, lIndex1,
+        rShoulder, rArm, rForeArm, rHand,
+        lLeg, lShin, lFoot, lToe,
+        rLeg, rShin, rFoot, rToe,
+      ]),
+    );
+    somaScene.add(skin);
+
+    const inst = new MannequinInstance({
+      actorId: 'soma_a_pose_test',
+      mannequinId: 'kimodo-soma77',
+      color: '#D94E4E',
+      heightM: 1.760515,
+      idColor: encodeEntityIdColor(2),
+    });
+    inst.attachLoadedScene(somaScene, DEFAULT_RIG_PROFILES);
+    expect(inst.profile?.name).toBe('soma77');
+
+    // 1. Identity canonical deltas must produce exact canonical T-pose (matches vref22 FK < 1mm)
+    const idDeltas = new Float32Array(VREF22_JOINTS.length * 4);
+    for (let i = 0; i < VREF22_JOINTS.length; i++) idDeltas[i * 4 + 3] = 1;
+    inst.applyFrame([0, 1.0, 0], idDeltas);
+    somaScene.updateMatrixWorld(true);
+    const expectedTpose = computeCanonicalWorldPositions([0, 1.0, 0], idDeltas, 1.0);
+    const tLeftHand = inst.getJointWorldPosition('LeftHand')!;
+    const tRightHand = inst.getJointWorldPosition('RightHand')!;
+    expectVecClose([tLeftHand.x, tLeftHand.y, tLeftHand.z], expectedTpose.positions[VREF22_INDEX.LeftHand], 0.002);
+    expectVecClose([tRightHand.x, tRightHand.y, tRightHand.z], expectedTpose.positions[VREF22_INDEX.RightHand], 0.002);
+
+    // 2. Real sitting/guard arm pose from soma77_v1 sitting_idle_03: hands must stay forward on their own sides
+    const poseDeltas = new Float32Array(idDeltas);
+    poseDeltas.set(quatNormalize([0.020, -0.116, -0.033, 0.993]), VREF22_INDEX.LeftShoulder * 4);
+    poseDeltas.set(quatNormalize([0.123, -0.190, -0.480, 0.847]), VREF22_INDEX.LeftArm * 4);
+    poseDeltas.set(quatNormalize([0.0, -0.482, 0.0, 0.876]), VREF22_INDEX.LeftForeArm * 4);
+    poseDeltas.set(quatNormalize([0.244, -0.067, 0.366, 0.896]), VREF22_INDEX.LeftHand * 4);
+    poseDeltas.set(quatNormalize([0.023, -0.039, 0.073, 0.996]), VREF22_INDEX.RightShoulder * 4);
+    poseDeltas.set(quatNormalize([0.139, 0.291, 0.497, 0.806]), VREF22_INDEX.RightArm * 4);
+    poseDeltas.set(quatNormalize([0.0, 0.451, 0.0, 0.892]), VREF22_INDEX.RightForeArm * 4);
+    poseDeltas.set(quatNormalize([0.339, 0.156, -0.271, 0.887]), VREF22_INDEX.RightHand * 4);
+
+    inst.applyFrame([0, 1.0, 0], poseDeltas);
+    somaScene.updateMatrixWorld(true);
+
+    const expectedFk = computeCanonicalWorldPositions([0, 1.0, 0], poseDeltas, 1.0);
+    const lh = inst.getJointWorldPosition('LeftHand')!;
+    const rh = inst.getJointWorldPosition('RightHand')!;
+    const le = inst.getJointWorldPosition('LeftForeArm')!;
+    const re = inst.getJointWorldPosition('RightForeArm')!;
+
+    expectVecClose([lh.x, lh.y, lh.z], expectedFk.positions[VREF22_INDEX.LeftHand], 0.005);
+    expectVecClose([rh.x, rh.y, rh.z], expectedFk.positions[VREF22_INDEX.RightHand], 0.005);
+    // Left hand stays on +X (actor left) and forward (+Z); right hand stays on -X (actor right) and forward (+Z)
+    expect(lh.x).toBeGreaterThan(0.15);
+    expect(lh.z).toBeGreaterThan(0.25);
+    expect(rh.x).toBeLessThan(-0.12);
+    expect(rh.z).toBeGreaterThan(0.22);
+    expect(le.z).toBeGreaterThan(0.05);
+    expect(re.z).toBeGreaterThan(0.03);
+
+    // 3. Gizmo round-trip (`worldQuatToCanonicalDelta`) recovers exact applied LeftArm delta
+    const lArmWorldQ = new THREE.Quaternion();
+    lArm.getWorldQuaternion(lArmWorldQ);
+    const recovered = inst.worldQuatToCanonicalDelta('LeftArm', lArmWorldQ);
+    expect(
+      quatAngleBetween(recovered, quatNormalize([0.123, -0.190, -0.480, 0.847])),
+    ).toBeLessThan(1e-3);
+
+    geom.dispose();
+    inst.dispose();
+  });
+
+  it('calibrates A-pose UE5 skinned rig limbs to canonical T-pose so hands match vref22 FK', () => {
+    const ue5Scene = new THREE.Group();
+    const makeBone = (name: string, pos: Vec3, rot: QuatXYZW): THREE.Bone => {
+      const b = new THREE.Bone();
+      b.name = name;
+      b.position.set(pos[0], pos[1], pos[2]);
+      b.quaternion.set(rot[0], rot[1], rot[2], rot[3]);
+      return b;
+    };
+
+    // Exact hierarchy & A-pose bind rotations from assets/mannequins/ue5-manny.glb
+    const pelvis = makeBone('pelvis_78', [0, 0.959, 0.023], [-0.022, 0.707, -0.022, 0.706]);
+    const s1 = makeBone('spine_01_61', [0, 0.037, 0], [0, -0.001, 0.126, 0.992]);
+    const s2 = makeBone('spine_02_60', [0, 0.068, 0], [0, 0, -0.03, 1]);
+    const s3 = makeBone('spine_03_59', [0, 0.072, 0], [0, 0, -0.095, 0.995]);
+    const s4 = makeBone('spine_04_58', [0, 0.085, 0], [0, 0, -0.051, 0.999]);
+    const s5 = makeBone('spine_05_57', [0, 0.194, 0], [0, 0, -0.006, 1]);
+    const clavL = makeBone('clavicle_l_29', [0.013, 0.055, 0.014], [0.755, 0.083, 0.041, 0.65]);
+    const uArmL = makeBone('upperarm_l_28', [0, 0.178, 0], [0.392, -0.02, 0.02, 0.92]);
+    const lArmL = makeBone('lowerarm_l_25', [0, 0.278, 0], [0, 0, 0.334, 0.943]);
+    const handL = makeBone('hand_l_24', [0, 0.273, 0], [0.035, -0.555, 0.026, 0.831]);
+    const clavR = makeBone('clavicle_r_56', [0.013, 0.055, -0.014], [-0.041, 0.65, -0.755, 0.083]);
+    const uArmR = makeBone('upperarm_r_55', [0, 0.178, 0], [0.392, 0.02, -0.02, 0.92]);
+    const lArmR = makeBone('lowerarm_r_52', [0, 0.278, 0], [0, 0, -0.334, 0.943]);
+    const handR = makeBone('hand_r_51', [0, 0.273, 0], [0.035, 0.555, -0.026, 0.831]);
+    const head = makeBone('head_0', [0, 0.18, 0], [0, 0, 0, 1]);
+
+    pelvis.add(s1);
+    s1.add(s2);
+    s2.add(s3);
+    s3.add(s4);
+    s4.add(s5);
+    s5.add(clavL, clavR, head);
+    clavL.add(uArmL);
+    uArmL.add(lArmL);
+    lArmL.add(handL);
+    clavR.add(uArmR);
+    uArmR.add(lArmR);
+    lArmR.add(handR);
+    ue5Scene.add(pelvis);
+
+    const geom = new THREE.BoxGeometry(0.4, 1.760515, 0.25);
+    geom.translate(0, 0.8802575, 0);
+    const skin = new THREE.SkinnedMesh(geom);
+    skin.bind(
+      new THREE.Skeleton([
+        pelvis, s1, s2, s3, s4, s5, clavL, uArmL, lArmL, handL, clavR, uArmR, lArmR, handR, head,
+      ]),
+    );
+    ue5Scene.add(skin);
+
+    const inst = new MannequinInstance({
+      actorId: 'ue5_a_pose_test',
+      mannequinId: 'ue5-manny',
+      color: '#3B82C4',
+      heightM: 1.760515,
+      idColor: encodeEntityIdColor(3),
+    });
+    inst.attachLoadedScene(ue5Scene, DEFAULT_RIG_PROFILES);
+    expect(inst.profile?.name).toBe('ue5');
+
+    const poseDeltas = new Float32Array(VREF22_JOINTS.length * 4);
+    for (let i = 0; i < VREF22_JOINTS.length; i++) poseDeltas[i * 4 + 3] = 1;
+    poseDeltas.set(quatNormalize([0.123, -0.190, -0.480, 0.847]), VREF22_INDEX.LeftArm * 4);
+    poseDeltas.set(quatNormalize([0.0, -0.482, 0.0, 0.876]), VREF22_INDEX.LeftForeArm * 4);
+    poseDeltas.set(quatNormalize([0.139, 0.291, 0.497, 0.806]), VREF22_INDEX.RightArm * 4);
+    poseDeltas.set(quatNormalize([0.0, 0.451, 0.0, 0.892]), VREF22_INDEX.RightForeArm * 4);
+
+    inst.applyFrame([0, 1.0, 0], poseDeltas);
+    ue5Scene.updateMatrixWorld(true);
+
+    const lh = inst.getJointWorldPosition('LeftHand')!;
+    const rh = inst.getJointWorldPosition('RightHand')!;
+    expect(lh.x).toBeGreaterThan(0.12);
+    expect(lh.z).toBeGreaterThan(0.18);
+    expect(rh.x).toBeLessThan(-0.10);
+    expect(rh.z).toBeGreaterThan(0.15);
+
+    geom.dispose();
     inst.dispose();
   });
 });

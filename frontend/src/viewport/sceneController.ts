@@ -45,6 +45,7 @@ import {
   updateInverseDepthRange,
   type DepthQuantileStats,
 } from './shaders';
+import { getPropPrototypeGeometry } from './propFactory';
 
 /** Deterministic frame renderer contract consumed by the WebCodecs multi-pass exporter (Task 12). */
 export interface ExportFrameSource {
@@ -615,6 +616,11 @@ export class SceneController implements ExportFrameSource {
       const idColor = encodeEntityIdColor(propOffset + idx);
       const existing = this.props.get(prop.id);
       if (existing) {
+        const proto = getPropPrototypeGeometry(prop.kind, prop.label);
+        if (existing.mesh.geometry !== proto.geometry) {
+          existing.mesh.geometry = proto.geometry;
+          existing.edges.geometry = proto.edgesGeometry;
+        }
         existing.numericId = idx;
         existing.spec = prop;
         existing.idColor = idColor;
@@ -1461,12 +1467,13 @@ export class SceneController implements ExportFrameSource {
     const normalMat = createCameraNormalMaterial();
     const idMaskMat = createIdMaskMaterial(idColor);
 
-    const mesh = new THREE.Mesh(this.unitBoxGeom, solidMat);
+    const proto = getPropPrototypeGeometry(prop.kind, prop.label);
+    const mesh = new THREE.Mesh(proto.geometry, solidMat);
     mesh.name = `prop:${prop.id}`;
     mesh.scale.set(prop.size[0], prop.size[1], prop.size[2]);
     mesh.userData = { entityKind: 'prop', propId: prop.id };
 
-    const edges = new THREE.LineSegments(this.unitEdgesGeom, edgeMat);
+    const edges = new THREE.LineSegments(proto.edgesGeometry, edgeMat);
     edges.name = `prop_edges:${prop.id}`;
     mesh.add(edges);
 

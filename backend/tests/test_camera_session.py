@@ -675,3 +675,114 @@ def test_angular_velocity_warning_and_prop_dirty_path(tmp_path) -> None:
     assert sess.compile_counts["camera_runs"] == c0 + 1
     assert isinstance(sess.validate(FrameRange(start=0, end=24)), list)
     store.close()
+
+
+def test_camera_stays_smooth_when_actors_cross_and_reverse_subjects() -> None:
+    """Regression: crossing/clinching actors, reversed subject_ids, occlusion, and heavy shake never bounce."""
+    num_frames = 120
+    # Actors cross right past each other around frame 50..70 (sep dips to 0.15m, line-of-action spins ~180 deg)
+    wpos_a = np.zeros((num_frames, 22, 3), dtype=np.float32)
+    wpos_b = np.zeros((num_frames, 22, 3), dtype=np.float32)
+    t = np.linspace(0.0, 1.0, num_frames, dtype=np.float32)
+    ax = -2.0 + 4.0 * t
+    az = 0.08 * np.sin(np.pi * t)
+    bx = 2.0 - 4.0 * t
+    bz = -0.08 * np.sin(np.pi * t)
+    for j in range(22):
+        jy = 0.95 if j == 0 else (1.25 if j == VREF22_INDEX["Chest"] else 1.55)
+        wpos_a[:, j, 0] = ax
+        wpos_a[:, j, 1] = jy
+        wpos_a[:, j, 2] = az
+        wpos_b[:, j, 0] = bx
+        wpos_b[:, j, 1] = jy
+        wpos_b[:, j, 2] = bz
+    wpos = {"A": wpos_a, "B": wpos_b}
+    empty_props = np.zeros((0, num_frames, 7), dtype=np.float32)
+    impulses = np.zeros((num_frames,), dtype=np.float32)
+    impulses[40] = 1.6
+
+    # 1) Crossing actors mid-shot must NOT teleport static/orbit/spiral/two_shot/over_the_shoulder cameras
+    for preset, az_deg in [
+        ("static", 90.0),
+        ("orbit", 45.0),
+        ("spiral", 70.0),
+        ("two_shot", 90.0),
+        ("over_the_shoulder", 10.0),
+        ("low_angle_dolly_in", 45.0),
+    ]:
+        proj = ProjectState(
+            seed=7,
+            duration_frames=num_frames,
+            cast=[ActorSpec(id="A"), ActorSpec(id="B")],
+            camera_rules=CameraRules(enforce_180_axis=True, axis_side=1, avoid_occlusion=False),
+            shots=[
+                ShotSpec(
+                    id="s1",
+                    frames=FrameRange(start=0, end=num_frames),
+                    preset=preset,  # type: ignore[arg-type]
+                    subject_ids=["A", "B"],
+                    azimuth_deg=az_deg,
+                    distance_m=4.0,
+                    height_m=1.5,
+                    shake_intensity=1.6,
+                )
+            ],
+        )
+        cam, _, _ = solve_camera_tracks(proj, wpos, empty_props, impulses)
+        pos = cam[:, 0:3].astype(np.float64)
+        eff_tgt = cam[:, 3:6].astype(np.float64).copy()
+        eff_tgt[:, 0] += cam[:, 8]
+        eff_tgt[:, 1] += cam[:, 9]
+        dpos = np.linalg.norm(np.diff(pos, axis=0), axis=1)
+        views = eff_tgt - pos
+        views /= np.maximum(np.linalg.norm(views, axis=1, keepdims=True), 1e-6)
+        ang = np.degrees(np.arccos(np.clip(np.sum(views[:-1] * views[1:], axis=1), -1.0, 1.0)))
+        assert float(dpos.max()) < 0.35, f"preset={preset} teleported dpos={dpos.max():.2f}m/f"
+        assert float(ang.max()) < 5.0, f"preset={preset} whipped ang={ang.max():.2f}deg/f"
+
+    # 2) Reversing subject_ids order across consecutive shots must stay on the SAME canonical 180-deg side
+    wpos_steady = _two_actor_world_pos(120)
+    proj_rev = ProjectState(
+        seed=11,
+        duration_frames=120,
+        cast=[ActorSpec(id="A"), ActorSpec(id="B")],
+        camera_rules=CameraRules(enforce_180_axis=True, axis_side=1, avoid_occlusion=False),
+        shots=[
+            ShotSpec(id="s1", frames=FrameRange(start=0, end=60), preset="dolly_in", subject_ids=["A", "B"], azimuth_deg=20.0),
+            ShotSpec(id="s2", frames=FrameRange(start=60, end=120), preset="orbit", subject_ids=["B", "A"], azimuth_deg=20.0),
+        ],
+    )
+    cam_rev, _, _ = solve_camera_tracks(proj_rev, wpos_steady, empty_props, np.zeros((120,), dtype=np.float32))
+    assert float(np.min(cam_rev[:60, 2])) > 0.2
+    assert float(np.min(cam_rev[60:, 2])) > 0.2, (
+        f"Reversed subject_ids flipped camera to -Z side (min z={float(np.min(cam_rev[60:, 2])):.2f})"
+    )
+
+    # 3) Static occlusion dodge must NOT create a 6-frame bounce spike
+    blocker = PropSpec(id="p1", kind="pillar", size=(1.2, 2.6, 0.6), position=(0.0, 1.3, 2.0), mode="static")
+    prop_poses = np.zeros((1, 60, 7), dtype=np.float32)
+    prop_poses[0, :, :3] = [0.0, 1.3, 2.0]
+    prop_poses[0, :, 6] = 1.0
+    proj_occ = ProjectState(
+        duration_frames=60,
+        stage=StageSpec(props=[blocker]),
+        cast=[ActorSpec(id="A"), ActorSpec(id="B")],
+        beats=[
+            BeatSpec(
+                id="b1",
+                frames=FrameRange(start=0, end=60),
+                mode="paired",
+                attacker="A",
+                defender="B",
+                category="paired_strike",
+                contact=ContactSpec(hit_frame=30, bone_a="RightHand", bone_b="LeftForeArm"),
+            )
+        ],
+        camera_rules=CameraRules(enforce_180_axis=True, axis_side=1, avoid_occlusion=True),
+        shots=[ShotSpec(id="s_occ", frames=FrameRange(start=0, end=60), preset="static", subject_ids=["A", "B"], distance_m=4.0, height_m=1.1)],
+    )
+    cam_occ, _, _ = solve_camera_tracks(
+        proj_occ, _two_actor_world_pos(60), prop_poses, np.zeros((60,), dtype=np.float32)
+    )
+    occ_dpos = np.linalg.norm(np.diff(cam_occ[:, 0:3].astype(np.float64), axis=0), axis=1)
+    assert float(occ_dpos.max()) < 0.05, f"Static occlusion dodge bounced camera by {occ_dpos.max():.3f}m/f"

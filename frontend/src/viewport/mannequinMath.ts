@@ -70,6 +70,42 @@ export function quatFromAxisAngle(axis: Vec3, angleRad: number): QuatXYZW {
   return [axis[0] * s, axis[1] * s, axis[2] * s, Math.cos(half)];
 }
 
+/** Returns the shortest-arc unit quaternion rotating vector `from` onto vector `to`. */
+export function quatFromUnitVectors(from: Vec3, to: Vec3): QuatXYZW {
+  const fl = Math.hypot(from[0], from[1], from[2]);
+  const tl = Math.hypot(to[0], to[1], to[2]);
+  if (!Number.isFinite(fl) || !Number.isFinite(tl) || fl < 1e-12 || tl < 1e-12) {
+    return [0, 0, 0, 1];
+  }
+  const fx = from[0] / fl;
+  const fy = from[1] / fl;
+  const fz = from[2] / fl;
+  const tx = to[0] / tl;
+  const ty = to[1] / tl;
+  const tz = to[2] / tl;
+
+  const dot = Math.max(-1, Math.min(1, fx * tx + fy * ty + fz * tz));
+  if (dot > 1 - 1e-7) {
+    return [0, 0, 0, 1];
+  }
+  if (dot < -1 + 1e-7) {
+    // 180-degree flip: pick any stable orthogonal axis
+    let ax = -fz;
+    let ay = 0;
+    let az = fx;
+    if (Math.hypot(ax, ay, az) < 1e-5) {
+      ax = 0;
+      ay = fz;
+      az = -fy;
+    }
+    return quatFromAxisAngle([ax, ay, az], Math.PI);
+  }
+  const cx = fy * tz - fz * ty;
+  const cy = fz * tx - fx * tz;
+  const cz = fx * ty - fy * tx;
+  return quatFromAxisAngle([cx, cy, cz], Math.acos(dot));
+}
+
 /** Rotates 3D vector `v` by unit quaternion `q` (`q * (v, 0) * conj(q)`). */
 export function quatRotateVec3(q: QuatXYZW, v: Vec3): Vec3 {
   const [qx, qy, qz, qw] = quatNormalize(q);

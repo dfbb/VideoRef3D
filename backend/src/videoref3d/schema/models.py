@@ -323,8 +323,11 @@ class BeatSpec(BaseModel):
     defender: str | None = None
     category: ActionCategory = "idle"
     query: str = ""
+    defender_query: str = ""
+    generator: Literal["auto", "hymotion", "kimodo", "library"] = "auto"
     tags: list[str] = Field(default_factory=list)
     waypoints_2d: list[Vec2] = Field(default_factory=list)
+    altitude_y: list[float] = Field(default_factory=list)
     blend_in_frames: StrictInt = Field(default=6, ge=0, le=30)
     hand_pose: Literal["relaxed", "fist", "open"] | None = None
     contact: ContactSpec | None = None
@@ -332,6 +335,8 @@ class BeatSpec(BaseModel):
 
     @model_validator(mode="after")
     def _check_beat(self) -> BeatSpec:
+        for alt in self.altitude_y:
+            _check_finite_float(alt, "altitude_y")
         if self.mode == "paired":
             if not self.attacker or not self.defender:
                 raise ValueError("paired BeatSpec requires both 'attacker' and 'defender'")
