@@ -1,5 +1,7 @@
 # VideoRef3D
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 **VideoRef3D** 是一个面向文生视频与视频重绘（V2V）工作流的**文本驱动 3D 白模动画预演工作台**。它将自然语言分镜提示词经由低成本 LLM 编译为结构化导演 DSL，驱动预制分色人物白模、简化立方体道具与多机位运镜，在浏览器内通过 WebCodecs 硬件编码直接导出 H.264 MP4 及深度、灰模、法线、ID Mask、2D 骨架、相机参数与剪辑时间线（OTIO）等参考资产。
 
 项目专注解决下游视频模型最难控制的三类几何问题——**多角色空间站位、近身激烈打斗交互、复杂多机位运镜一致性**——不绑定特定下游视频模型，所有输出均为通用参考视频与标准元数据。
